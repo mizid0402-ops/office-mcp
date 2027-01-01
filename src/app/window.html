@@ -1,0 +1,40 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <meta name="office-panel-key" content="" />
+  <title>办公室</title>
+  <link rel="stylesheet" href="./office.css" />
+</head>
+<body>
+  <div id="app" class="app">
+    <div id="shell" class="shell" data-view="list">
+      <p id="offline" class="quiet offline" role="status" hidden>连接已断开，正在重试…</p>
+      <section class="page list" aria-label="首页">
+        <header class="bar">
+          <div class="col">
+            <h1 id="title" class="bar-title">办公室</h1>
+            <div id="tabs" class="tabs" role="tablist" hidden></div>
+            <span class="spacer"></span>
+            <button id="more" data-key="more" class="bar-btn icon" type="button" aria-label="更多" title="更多" aria-expanded="false">
+              <svg width="16" height="16" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><circle cx="5" cy="12" r="1.8"/><circle cx="12" cy="12" r="1.8"/><circle cx="19" cy="12" r="1.8"/></svg>
+            </button>
+          </div>
+        </header>
+        <div class="scroll home"><div id="home" class="col list-body"><p class="quiet">正在加载…</p></div></div>
+        <div id="steward" class="steward" role="tabpanel" aria-label="工作管家"></div>
+        <button id="library-bar" data-key="library" class="pool-bar" type="button" aria-label="打开模型库"><b>模型库</b><span class="pool-bar-names"></span><span class="soft">›</span></button>
+      </section>
+      <section id="side-page" class="page pool" hidden></section>
+      <section id="work-page" class="page pool work" aria-label="任务" hidden></section>
+      <div class="dock"></div>
+    </div>
+  </div>
+
+  <div id="pop" class="pop" hidden></div>
+  <div id="notice" class="notice low" role="status" hidden><span id="notice-text"></span></div>
+
+  <script type="module" src="./window.ts"></script>
+</body>
+</html>
