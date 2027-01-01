@@ -2,6 +2,10 @@
 
 给多模态分工提供一个可视化窗口。在 Claude Code、Codex 等工具里说「打开办公室」，即可在右侧查看各模型的任务、回答和待决定的问题。
 
+[![办公室演示](docs/office-demo.webp)](docs/office-demo.mp4)
+
+[高清视频](docs/office-demo.mp4)
+
 ## 支持的模型
 
 | | 模型 | 使用方式 |
