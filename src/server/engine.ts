@@ -2,9 +2,10 @@ import type { Endpoint } from "./endpoint.js";
 import type { Limits } from "./pick.js";
 import { execFile, spawn } from "node:child_process";
 import { existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, writeFileSync } from "node:fs";
-import { delimiter, join } from "node:path";
+import { join } from "node:path";
 import { createInterface } from "node:readline";
 import type { Usage } from "./prices.js";
+import { findProgram } from "./program.js";
 import type { Job } from "./provide.js";
 import { responsesUrl, endpointOf, type Provider } from "./supply.js";
 
@@ -27,12 +28,6 @@ const CUT = "思考过长，达到单次输出上限；可继续本次派活，�
 const tooLong = /output token (limit|maximum)/i;
 const windows = process.platform === "win32";
 const json = (line: string) => { try { return JSON.parse(line) as Record<string, any>; } catch { return undefined; } };
-
-/** Where a program is, by its name alone. */
-export function findProgram(name: string, env: NodeJS.ProcessEnv = process.env) {
-  const path = Object.entries(env).find(([key]) => key.toUpperCase() === "PATH")?.[1] ?? "";
-  for (const folder of path.split(delimiter).filter(Boolean)) for (const file of windows ? [`${name}.cmd`, `${name}.exe`] : [name]) if (existsSync(join(folder, file))) return join(folder, file);
-}
 
 /** Whether work can be handed to a program here. On Windows Codex's sandbox cannot keep a model from reading outside the copy, and Codex then refuses to start. */
 export const usable = (id: EngineId, there = !!findProgram(id), onWindows = windows) => there && !(onWindows && id === "codex");

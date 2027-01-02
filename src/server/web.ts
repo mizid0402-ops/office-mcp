@@ -28,8 +28,8 @@ async function readBody(request: IncomingMessage) {
   return JSON.parse(Buffer.concat(chunks).toString("utf8")) as { name: string; arguments?: unknown };
 }
 
-/** Serves the panel to browsers on this computer. */
-export async function startWeb(panel: WebPanel, firstPort: number, onRequest = () => {}) {
+/** Serves the panel to browsers on this computer. With `strict` it is this very port or none. */
+export async function startWeb(panel: WebPanel, firstPort: number, onRequest = () => {}, strict = false) {
   let origins = new Set<string>();
   const server = createServer((request, response) => {
     const answer = (status: number, type: string, body: string, headers: Record<string, string> = {}) => {
@@ -76,7 +76,11 @@ export async function startWeb(panel: WebPanel, firstPort: number, onRequest = (
     } catch (error) {
       const { code } = error as NodeJS.ErrnoException;
       // Windows may also reserve ranges of ports, which it reports as EACCES.
-      if (attempt >= PORTS_TO_TRY || (code !== "EADDRINUSE" && code !== "EACCES")) throw error;
+      const taken = code === "EADDRINUSE" || code === "EACCES";
+      if (strict && taken) {
+        throw new Error(`网页面板的端口 ${port} ${code === "EADDRINUSE" ? "已被其他程序占用" : "被 Windows 保留或没有使用权限"}（${code}），办公室服务没有启动`, { cause: error });
+      }
+      if (attempt >= PORTS_TO_TRY || !taken) throw error;
     }
   }
   const actual = (server.address() as AddressInfo).port;

@@ -6,7 +6,7 @@ import { z } from "zod";
 import type { Component, OfficeTool, PanelTool } from "./component.js";
 import type { OfficeHost } from "./host.js";
 import type { WebPanel } from "./web.js";
-import { LAZY, type Talk } from "./work.js";
+import { LAZY, LAYOUTS, type Talk } from "./work.js";
 
 const APP_URI = "ui://office/app.html";
 const WINDOW_PAGE = "window.html";
@@ -126,12 +126,16 @@ function windowPanel(host: OfficeHost) {
   };
   const view = () => {
     const lists = host.window().lists();
-    return { ...lists, ...host.window().overview(lists.tasks), lazy: host.window().work.lazy, components: host.components?.() ?? [] };
+    return { ...lists, ...host.window().overview(lists.tasks), lazy: host.window().work.lazy, layout: host.window().work.layout, components: host.components?.() ?? [] };
   };
   add("ui_window", "读取窗口首页。", z.object({}), view);
   add("ui_ask_answer", "提交用户对一个问题的选择。", z.object({ ask_id: text, answer: text.max(2000, "内容过长") }), a => ({ ...host.window().asks.answer(a.ask_id, a.answer), ...view() }));
   add("ui_lazy", "设置任务多久没有动静后转为懒加载。", z.object({ minutes: z.literal(LAZY) }), a => {
     host.window().work.lazy = a.minutes;
+    return view();
+  });
+  add("ui_layout", "设置任务页排版。", z.object({ layout: z.enum(LAYOUTS) }), a => {
+    host.window().work.layout = a.layout;
     return view();
   });
   add("ui_component", "开启或关闭一个组件。", z.object({ id: text, on: z.boolean() }), async a => {

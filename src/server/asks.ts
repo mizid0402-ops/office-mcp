@@ -71,7 +71,11 @@ export class Asks {
     try {
       for (const end = Date.now() + seconds * 1000; open() && Date.now() < end;) await new Promise(done => setTimeout(done, LOOK_MS));
     } finally {
-      for (const id of ids) this.waiting.set(id, this.waiting.get(id)! - 1);
+      for (const id of ids) {
+        const others = this.waiting.get(id)! - 1;
+        if (others) this.waiting.set(id, others);
+        else this.waiting.delete(id);
+      }
     }
     return ids.map(id => this.row(id)).map(({ id, question, status, answer }) => ({ ask_id: id, question, status, answer }));
   }

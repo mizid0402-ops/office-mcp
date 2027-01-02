@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, linkSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
 import { join, resolve } from "node:path";
 import test from "node:test";
@@ -149,6 +149,29 @@ test("添加供应商、更新模型、选择模型、修改上限", async t => 
   it.close();
 });
 
+test("派活的程序启动不了时记为失败，记录整份换新，不在原文件上改写", async t => {
+  const root = folder(t), { home } = project(root), db = new OfficeDb(join(root, "data")), node = process.execPath, before = join(root, "before.json");
+  cleanup(t, () => db.close());
+  const it = await providers.start({ db, window: new OfficeWindow(db, { reportsDir: join(root, "reports"), workDir: join(root, "work") }), options: { dataDir: join(root, "data") } });
+  it.supply.save([{ id: "own-1", name: "测试", baseUrl: "http://127.0.0.1:1", listed: [{ id: "glm-5.4" }], on: ["glm-5.4"], limit: 10 }]);
+  it.opencode = { on: true };
+  const launch = it.launch.bind(it), file = run => join(root, "work", "runs", run, "run.json");
+  it.launch = (what, run) => {
+    // A second name for the same file: it changes along if the file is written over, and stays if another takes its place.
+    linkSync(file(run), before);
+    process.execPath = join(root, "none.exe");
+    try { return launch(what, run); } finally { process.execPath = node; }
+  };
+  const run = await it.dispatch({ provider: "own-1", model: "glm-5.4", scene: "implement", task: "写", reason: "试", project: home }, null);
+  const record = path => JSON.parse(readFileSync(path, "utf8"));
+  for (let i = 0; i < 100 && record(file(run)).status === "running"; i++) await new Promise(done => setTimeout(done, 20));
+  assert.equal(record(file(run)).status, "failed");
+  assert.match(record(file(run)).error, /ENOENT/);
+  assert.equal(record(before).status, "running");
+  assert.equal(existsSync(`${file(run)}.tmp`), false);
+  it.close();
+});
+
 test("供应商的记录只由供应商组件继续，关闭后说明原因", t => {
   const root = folder(t), work = join(root, "work"), db = new OfficeDb(join(root, "data"));
   cleanup(t, () => db.close());
@@ -247,7 +270,7 @@ test("上下文和单次输出：先用供应商列表里的，再查公开目�
   assert.deepEqual(sizeOf({ id: "own-1", listed: [] }, "deepseek-flash"), {});
   // Never more than today's money pays for.
   assert.equal(of("glm", "glm-5.4", 2.8).output, 100_000);
-  assert.equal(of("glm", "glm-5.4", 0.01).output, 8000);
+  assert.equal(of("glm", "glm-5.4", 0.01).output, 357);
 
   assert.deepEqual(saidSize({ context_length: 300_000, top_provider: { max_completion_tokens: 90_000 } }), { context: 300_000, output: 90_000 });
   assert.deepEqual(newestModels("own-1", [{ id: "big-1", limits: { context: 7000 } }])[0].limits, { context: 7000 });

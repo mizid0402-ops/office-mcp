@@ -1,4 +1,5 @@
 import { createHash, randomBytes } from "node:crypto";
+import { appendFileSync, mkdirSync } from "node:fs";
 import { homedir } from "node:os";
 import { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -12,7 +13,7 @@ import { officeServer } from "./mcp.js";
 import { panelPort } from "./web.js";
 
 const entry = fileURLToPath(import.meta.url);
-/** An open page keeps asking, so this only ends a service nobody looks at any more. */
+/** An open page keeps asking, so this only ends a service nobody looks at any more. One that Windows started stays. */
 const SERVICE_IDLE_MS = 12 * 60 * 60_000;
 
 interface MasterOptions {
@@ -39,7 +40,8 @@ interface MasterOptions {
 export async function startMaster(options: MasterOptions) {
   const { appHtml, standby, webPort, ...rest } = options;
   const session = new HostSession({
-    ...rest, ...(webPort === undefined ? {} : { web: { port: webPort, appHtml } }),
+    // Tools and bookmarks rely on the address of a service, so it does not move to another port.
+    ...rest, ...(webPort === undefined ? {} : { web: { port: webPort, appHtml, strict: !!options.service } }),
   });
   const parts = await Promise.all(enabledComponents(options.dataDir, options.components).map(loadComponent));
   // A process that only checks whether the data is free holds it for an instant, which must not turn the service away.
@@ -70,7 +72,24 @@ export async function startMaster(options: MasterOptions) {
   };
 }
 
+/** Nobody sees what a service prints that Windows started, so it goes to the file a tool would have opened for it. */
+function logToFile(dataDir: string) {
+  const log = join(dataDir, "office.service.log");
+  mkdirSync(dataDir, { recursive: true });
+  process.stderr.write = (chunk: string | Uint8Array) => {
+    appendFileSync(log, chunk);
+    return true;
+  };
+  // Node prints these past process.stderr.
+  process.on("uncaughtException", error => {
+    console.error(error);
+    process.exit(1);
+  });
+}
+
 async function main() {
+  // A model that the skill has called loads the office like any other program would, and would call models again.
+  if (process.env.MULTI_MODEL_ACTIVE) throw new Error("办公室不能在被派活的模型里启动（MULTI_MODEL_ACTIVE 已设置），请在主控或终端里打开");
   const { values } = parseArgs({ options: {
     "data-dir": { type: "string" }, "reports-dir": { type: "string" }, "notes-dir": { type: "string" }, "work-dir": { type: "string" }, "app-html": { type: "string" },
     pipe: { type: "string" }, "host-name": { type: "string" }, web: { type: "boolean" }, "no-web": { type: "boolean" }, "web-port": { type: "string" },
@@ -79,6 +98,9 @@ async function main() {
     "fake-runner": { type: "boolean" }, "seats-config": { type: "string" }, workdir: { type: "string" },
   } });
   const dataDir = resolve(values["data-dir"] ?? ".office-data");
+  // Started by Windows rather than by a tool: it is meant to stay.
+  const resident = values.service && !process.send;
+  if (resident) logToFile(dataDir);
   const initial = values.components?.split(",").filter(Boolean) ?? [];
   const reportsDir = resolve(values["reports-dir"] ?? process.env.OFFICE_REPORTS_DIR ?? join(dataDir, "reports"));
   const workDir = resolve(values["work-dir"] ?? process.env.OFFICE_WORK_DIR ?? join(homedir(), ".config", "multi-model"));
@@ -124,7 +146,7 @@ async function main() {
   process.on("SIGTERM", shutdown);
   if (values.service) {
     process.send?.(READY, () => process.disconnect?.());
-    setInterval(() => { if (master.session.idleMs() > SERVICE_IDLE_MS) shutdown(); }, 60_000);
+    if (!resident) setInterval(() => { if (master.session.idleMs() > SERVICE_IDLE_MS) shutdown(); }, 60_000);
     return;
   }
   process.stdin.on("end", shutdown);

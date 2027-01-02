@@ -5,6 +5,7 @@ import type { OfficeDb } from "./db.js";
 import type { HostOptions, OfficeHost } from "./host.js";
 import type { OfficeWindow } from "./window.js";
 import type { Talk } from "./work.js";
+import type { WorkshopView } from "./workshop.js";
 
 /** What a component and the window agree on. A component written for another version is not started. */
 export const COMPONENT_API = 1;
@@ -45,9 +46,15 @@ export interface TaskPlace {
   /** Stands below the title instead of what the task is doing. */
   note?: string;
   /** Takes over the message box. The tool is given `to` and `text`, and `again` with the id of a message that is sent once more. The first of `to` is chosen until the user picks another. `waits` while nothing can be sent. */
-  say?: { tool: string; to: { id: string; label: string; note: string }[]; waits: boolean };
+  say?: { tool: string; to: { id: string; label: string; note: string }[]; waits: boolean;
+    /** How a message to `all` may go on by itself, with what is chosen to begin with. The tool is then also given `rounds`, `hands_on`, `stop_on_consensus`, and in `exclude` whom of `to` to leave out. With `readOnly` nobody can be allowed to change files. */
+    rounds?: { min: number; max: number; value: number; handsOn: boolean; consensus: boolean; readOnly?: boolean } };
   /** Stops the answer that is being given. */
   stop?: { tool: string };
+  /** What came of a discussion, and the changes that wait for the user. */
+  workshop?: WorkshopView;
+  /** Who can be started to go on with the results, the host's own maker first. */
+  handoff?: { targets: { provider: string; model: string; label: string; host?: boolean }[] };
 }
 
 export interface ComponentContext {

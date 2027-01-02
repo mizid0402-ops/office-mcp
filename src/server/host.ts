@@ -54,8 +54,8 @@ export interface HostOptions {
   service?: { onStopped(): void };
   /** Starts that service. Resolves once it has either opened the office or given up. */
   launch?: () => Promise<void>;
-  /** Also serves the panel to browsers on this computer. */
-  web?: { port: number; appHtml: string };
+  /** Also serves the panel to browsers on this computer. With `strict` the office does not open unless it gets this very port. */
+  web?: { port: number; appHtml: string; strict?: boolean };
 }
 
 /** What the active process leaves in the data directory so that another one can ask it to hand over. */
@@ -87,6 +87,16 @@ interface Active {
 /** The other process was not there, so nothing it was asked to do can have happened. */
 const unreachable = (error: unknown) => ["ENOENT", "ECONNREFUSED"].includes((error as { code?: string }).code ?? "");
 const delay = (ms: number) => new Promise(done => setTimeout(done, ms));
+const alive = (pid: number) => {
+  try {
+    return process.kill(pid, 0);
+  } catch (error) {
+    return (error as { code?: string }).code === "EPERM";
+  }
+};
+
+/** How long a service that is asked to stop may take to answer and be gone. */
+const STOP_MS = 10_000;
 
 const UNNAMED = "Neon";
 
@@ -209,13 +219,14 @@ export class HostSession implements OfficeHost {
     if (this.active) this.writeFile();
   }
 
-  /** The panel in a browser is a convenience, so the office still opens without it. */
+  /** Beside a tool the panel in a browser is a convenience, so the office still opens without it. */
   private async openWeb() {
     const { web } = this.options;
     if (!web) return;
     try {
-      return await startWeb(webPanel(this, () => [...this.parts.values()].map(({ component }) => component), web.appHtml), web.port, () => this.touch());
+      return await startWeb(webPanel(this, () => [...this.parts.values()].map(({ component }) => component), web.appHtml), web.port, () => this.touch(), web.strict);
     } catch (error) {
+      if (web.strict) throw error;
       console.error(`本机网页面板没有启动：${(error as Error).message}`);
     }
   }
@@ -233,12 +244,12 @@ export class HostSession implements OfficeHost {
   async activate() {
     const { dataDir, pipe, token } = this.options;
     const lock = acquireDataLock(dataDir);
-    let db: OfficeDb | undefined;
+    let db: OfficeDb | undefined, pipeOpened: (() => Promise<void>) | undefined;
     try {
       const opened = db = new OfficeDb(dataDir);
       const window = new OfficeWindow(db, this.options);
       const secret = this.secret = randomBytes(32).toString("hex");
-      const closePipe = await startPipe(pipe, token, (method, params) => {
+      const closePipe = pipeOpened = await startPipe(pipe, token, (method, params) => {
         if (method === "handover") return this.handOver(secret, params as { secret?: string; force?: boolean; stop?: boolean });
         if (method === "tool") return this.serve(secret, params as PassedCall);
         throw new Error("unknown_method");
@@ -268,6 +279,7 @@ export class HostSession implements OfficeHost {
     } catch (error) {
       if (this.active) await this.release();
       else {
+        await pipeOpened?.();
         db?.close();
         lock.release();
       }
@@ -418,17 +430,22 @@ export class HostSession implements OfficeHost {
     });
   }
 
-  /** Ends the office service of this data directory. Returns false if there is none. */
+  /** Ends the office service of this data directory and waits until it is gone. Returns false if there is none. */
   async stopService(force = false) {
     const service = this.other();
     if (!service?.service) return false;
+    const deadline = Date.now() + STOP_MS;
     try {
-      await pipeCall(service.pipe, service.token, "handover", { secret: service.secret, force, stop: true });
-      return true;
+      await pipeCall(service.pipe, service.token, "handover", { secret: service.secret, force, stop: true }, STOP_MS);
     } catch (error) {
       if (unreachable(error)) return false;
       throw error;
     }
+    // It answers before it lets go.
+    for (; Date.now() < deadline; await delay(100)) {
+      if (!alive(service.pid) && !dataLocked(this.options.dataDir)) return true;
+    }
+    throw new Error(`办公室服务同意关闭，但 ${STOP_MS / 1000} 秒后仍未退出（进程 ${service.pid}）或数据目录仍被占用。请稍后再试，原因见数据目录里的 office.service.log`);
   }
 
   async close() {

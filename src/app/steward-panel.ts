@@ -7,6 +7,7 @@ type Child = Node | string | null | undefined | false | Child[];
 interface Tools {
   h<K extends keyof HTMLElementTagNameMap>(tag: K, cls: string, ...children: Child[]): HTMLElementTagNameMap[K];
   btn(text: string, cls: string, action: () => unknown, key: string): HTMLButtonElement;
+  chevron(): Node;
   call<T>(name: string, args?: Record<string, unknown>): Promise<T>;
   /** Draws a part again without moving the focus. */
   keeping(part: HTMLElement, draw: () => void): void;
@@ -21,8 +22,9 @@ const clock = new Intl.DateTimeFormat("zh-CN", { hour: "2-digit", minute: "2-dig
 const date = new Intl.DateTimeFormat("zh-CN", { month: "numeric", day: "numeric" });
 
 /** Draws the list and the reader into `root`, wherever that stands on the page. */
-export function stewardPanel(root: HTMLElement, { h, btn, call, keeping, openTask, leaveTask, changed }: Tools) {
+export function stewardPanel(root: HTMLElement, { h, btn, chevron, call, keeping, openTask, leaveTask, changed }: Tools) {
   let entries: Entry[] | undefined, known = "", reading: string | undefined, opened: Opened | undefined;
+  const expanded = new Set<string>();
   const list = h("div", "col list-body"), listing = h("div", "scroll steward-list", list), title = h("h1", "bar-title"), feed = h("div", "col"), scroll = h("div", "scroll steward-text", feed), foot = h("div", "steward-foot");
   const back = btn("‹", "bar-btn icon pool-back", close, "steward-back");
   back.setAttribute("aria-label", "返回");
@@ -30,25 +32,39 @@ export function stewardPanel(root: HTMLElement, { h, btn, call, keeping, openTas
   reader.hidden = true;
   root.replaceChildren(listing, empty, reader);
 
-  const unread = () => entries?.filter(({ seen }) => !seen) ?? [];
+  const hasUnread = () => entries?.some(({ seen }) => !seen) ?? false;
 
-  const row = ({ id, title, lead, source, decided, at, seen, read }: Entry, earlier: boolean) => {
-    const node = btn("", `row work-row${id === reading ? " on" : ""}`, () => open(id), `steward-${id}`), time = new Date(at);
-    node.append(h("i", `dot ${seen ? "ring" : "new"}`), h("span", "row-text", h("span", "row-title", title), !!lead && h("span", "row-lead", lead),
-      h("span", "row-sub", [source, decided && !id.startsWith("ask:") ? `定论 ${decided}` : "", readNote(read), earlier ? date.format(time) : clock.format(time)].filter(Boolean).join(" · "))));
+  const row = ({ id, title, lead, source, decided, at, seen, read }: Entry, today: string) => {
+    const node = btn("", `row work-row${id === reading ? " on" : ""}`, () => open(id), `steward-${id}`), time = new Date(at), note = readNote(read);
+    node.append(h("i", `dot ${seen ? "ring" : "new"}`), h("span", "row-text", h("span", "row-title", title), !seen && h("span", "row-lead", lead),
+      h("span", "row-sub", [seen && note ? `重${note}` : note, source, decided && !id.startsWith("ask:") ? `定论 ${decided}` : "", time.toDateString() === today ? clock.format(time) : date.format(time)].filter(Boolean).join(" · "))));
     if (id === reading) node.setAttribute("aria-current", "true");
     return node;
   };
 
   function draw() {
-    const now = new Date(), yesterday = new Date(now.getFullYear(), now.getMonth(), now.getDate() - 1), rest = [...entries ?? []];
-    const groups = [["今天", now], ["昨天", yesterday], ["更早", undefined]].map(([name, day]) =>
-      ({ name: name as string, entries: day ? rest.filter(({ at }) => new Date(at).toDateString() === (day as Date).toDateString()) : rest.filter(({ at }) => new Date(at) < yesterday) })).filter(({ entries }) => entries.length);
-    keeping(list, () => list.replaceChildren(...groups.length ? groups.flatMap(({ name, entries }, index) => [
-      h("div", `section-label work-label${index ? " later" : ""}`, h("h2", "", `${name} ${entries.length}`),
-        !index && !!unread().length && btn("全部标为已看", "text-btn", async () => take(await call("ui_steward_seen", { seen: true })), "steward-all")),
-      ...entries.map(entry => row(entry, name === "更早")),
-    ]) : [h("p", "quiet", "暂无内容")]));
+    const today = new Date().toDateString();
+    const section = (seen: boolean, limit: number, key: string, name: string, first: boolean) => {
+      const group = (entries ?? []).filter(entry => entry.seen === seen);
+      if (!group.length) return null;
+      const open = expanded.has(key), label = `${name} ${group.length}`;
+      let head: HTMLElement;
+      if (group.length > limit) {
+        const toggle = btn(label, "nav-line", () => {
+          if (open) expanded.delete(key);
+          else expanded.add(key);
+          draw();
+        }, key);
+        toggle.append(chevron());
+        toggle.setAttribute("aria-expanded", String(open));
+        head = h("h2", "steward-label", toggle);
+      } else head = h("h2", first ? "section-label" : "section-label later", label);
+      return h("section", seen ? "steward-seen" : "", head, (open ? group : group.slice(0, limit)).map(entry => row(entry, today)));
+    };
+    const unread = section(false, 3, "steward-unread", "待看", true);
+    const seen = section(true, 2, "steward-read-list", "已看", !unread);
+    const sections = [unread, seen].filter(node => node !== null);
+    keeping(list, () => list.replaceChildren(...sections.length ? sections : [h("p", "quiet", "暂无内容")]));
   }
 
   function take(next: { entries: Entry[] }) {
@@ -62,6 +78,7 @@ export function stewardPanel(root: HTMLElement, { h, btn, call, keeping, openTas
     changed();
   }
   const load = async () => take(await call("ui_steward"));
+  const markAllSeen = async () => take(await call("ui_steward_seen", { seen: true }));
 
   const place = follow(scroll, () => opened && !opened.id.startsWith("ask:") ? { id: opened.id, version: opened.version, at: extent(scroll), done: atEnd(scroll) } : undefined, async position => {
     await call("ui_reading", position);
@@ -71,15 +88,16 @@ export function stewardPanel(root: HTMLElement, { h, btn, call, keeping, openTas
   function drawFoot() {
     if (!opened) return;
     const { id, task } = opened, next = following(entries ?? [], id), seen = entries?.find(entry => entry.id === id)?.seen;
-    const mark = async (seen: boolean) => {
+    const markUnread = async () => {
       place.forget();
-      const next = await call<{ entries: Entry[] }>("ui_steward_seen", { id, seen });
-      if (!seen) close();
+      const next = await call<{ entries: Entry[] }>("ui_steward_seen", { id, seen: false });
+      // The user may have gone on to another one.
+      if (reading === id) close();
       take(next);
     };
     keeping(foot, () => foot.replaceChildren(...[!!next && btn("下一份", "pool-btn", () => open(next.id), "steward-next"),
       !!task && btn("查看过程", "pool-btn plain", () => openTask(task), "steward-task"),
-      !id.startsWith("ask:") && (seen ? btn("标为未看", "pool-btn plain", () => mark(false), "steward-unseen") : btn("标为已看", "pool-btn plain", () => mark(true), "steward-seen"))].filter(node => !!node)));
+      !id.startsWith("ask:") && !!seen && btn("标为未看", "pool-btn plain", markUnread, "steward-unseen")].filter(node => !!node)));
     foot.hidden = !foot.childElementCount;
   }
 
@@ -130,5 +148,5 @@ export function stewardPanel(root: HTMLElement, { h, btn, call, keeping, openTas
     list.querySelector<HTMLElement>(`[data-key="steward-${CSS.escape(id ?? "")}"]`)?.focus({ preventScroll: true });
   }
 
-  return { load, /** Whether it has anything to go by yet. */ ready: () => !!entries, reading: () => !!reading && !reader.hidden, forget: () => { entries = undefined; known = ""; if (reading) close(); } };
+  return { load, hasUnread, markAllSeen, /** Whether it has anything to go by yet. */ ready: () => !!entries, reading: () => !!reading && !reader.hidden, forget: () => { entries = undefined; known = ""; expanded.clear(); if (reading) close(); } };
 }

@@ -8,7 +8,7 @@ import { stewardPanel } from "./steward-panel.js";
 import { maker, when, workPanel, type Lists } from "./work-panel.js";
 
 type Child = Node | string | null | undefined | false | Child[];
-type View = Lists & ReturnType<OfficeWindow["overview"]> & { components: ComponentState[]; lazy: number };
+type View = Lists & ReturnType<OfficeWindow["overview"]> & { components: ComponentState[]; lazy: number; layout: "outline" | "summary" };
 type Ask = View["asks"][number];
 
 const app = new App({ name: "办公室", version: "0.1.0" }, { availableDisplayModes: ["inline", "fullscreen"] }, { autoResize: false });
@@ -138,14 +138,16 @@ const advised = new Set<string>();
 /** The question beside the task on the page. */
 let viewed: string | undefined, asked: string | undefined, besideShut = true;
 
-const work = workPanel($("work-page"), shell, { h, btn, call, notice, copy, openMenu, closeMenu, menuAnchor: () => popFor, wire, chevron,
-  read: async () => show(await call<View>("ui_window")), changed: render, home: render,
+const workMore = more.cloneNode(true) as HTMLButtonElement;
+workMore.id = workMore.dataset.key = "work-more";
+const work = workPanel($("work-page"), shell, { more: workMore, h, btn, call, notice, copy, openMenu, closeMenu, menuAnchor: () => popFor, wire, chevron,
+  read: refresh, changed: render, home: render,
   viewing: task => { viewed = task; asked = undefined; besideShut = true; drawBeside(); } });
 // The task keeps itself up to date; what it has to ask comes with the rest.
-window.setInterval(() => { if (viewed && !document.hidden) void call<View>("ui_window").then(show).catch(() => {}); }, 2000);
+window.setInterval(() => { if (viewed && !document.hidden) void refresh().catch(() => {}); }, 2000);
 
 /** The list of what was settled and written, where that component is on. */
-const steward = stewardPanel($("steward"), { h, btn, call, keeping, openTask: id => work.show({ kind: "task", id }, true), leaveTask: () => { if (shell.hasAttribute("data-beside")) work.leave(); }, changed: () => drawTabs() });
+const steward = stewardPanel($("steward"), { h, btn, chevron, call, keeping, openTask: id => work.show({ kind: "task", id }, true), leaveTask: () => { if (shell.hasAttribute("data-beside")) work.leave(); }, changed: () => drawTabs() });
 const besides = () => view?.components.find(({ on, place }) => on && place === "tab");
 /** A conversation that began before the component was switched on cannot ask it anything. */
 const tabbed = () => !!besides() && steward.ready();
@@ -192,10 +194,17 @@ document.addEventListener("scroll", ({ target }) => {
   scrolling.set(target, window.setTimeout(() => { target.removeAttribute("data-scrolling"); scrolling.delete(target); }, 900));
 }, { capture: true, passive: true });
 
-let askedProviders = 0;
+let askedProviders = 0, shows = 0;
+/** An answer that took longer than a newer one says nothing new. */
+async function refresh() {
+  const before = shows, next = await call<View>("ui_window");
+  return shows === before ? show(next) : view!;
+}
 /** Takes in what the office said; the lists of work are drawn by their own panel. */
 function show(next: View) {
+  shows++;
   const { asks, library, components } = view = next, key = JSON.stringify([asks, library, components]);
+  work.setLayout(next.layout);
   if (key !== known) {
     known = key;
     redraw();
@@ -357,7 +366,7 @@ function drawBar() {
 let page: (() => void) | undefined;
 /** Opens a page over the first one. `draw` runs again whenever what it shows has changed. `to` is where its back button leads, if not to the first page. */
 function openPage(name: string, from: HTMLElement, draw: (body: HTMLElement) => void, { to, aside }: { to?: () => void; aside?: Child } = {}) {
-  if (shell.hasAttribute("data-beside")) work.leave();
+  if (shell.hasAttribute("data-beside") || !$("work-page").hidden) work.leave();
   const body = h("div", "col"), back = btn("‹", "bar-btn icon pool-back", () => {
     if (to) return to();
     page = undefined;
@@ -430,7 +439,7 @@ function openLibrary() {
 }
 
 const openComponents = () => openPage("组件", more, body => {
-  body.replaceChildren(entry(null, "窗口", "任务、待决定、待看、模型库"), ...view!.components.map(({ id, name, about, on, error }) => {
+  body.replaceChildren(h("p", "pool-hint", "浏览器页面立即生效，AI 工具在新对话中生效。"), entry(null, "窗口", "任务、待决定、待看、模型库"), ...view!.components.map(({ id, name, about, on, error }) => {
     return entry(null, name, error ? `启动失败：${error}` : about, toggle(name, on, async () => {
       show(await call<View>("ui_component", { id, on: !on }));
       // In a browser, what stands on the page of a task is there at once. Tools are taken up when a conversation begins.
@@ -440,17 +449,32 @@ const openComponents = () => openPage("组件", more, body => {
 });
 
 bar.onclick = () => { if (view) run(openLibrary); };
-more.onclick = () => popFor === more ? closeMenu(true) : openMenu(more, [
+const openMore = (anchor: HTMLElement) => popFor === anchor ? closeMenu(true) : openMenu(anchor, [
+  ...tab === "steward" && steward.hasUnread() ? [{ label: "全部标为已看", run: steward.markAllSeen }] : [],
   { label: "协作要求", run: () => work.show({ kind: "note", id: "rules" }) },
   { label: "用户偏好", run: () => work.show({ kind: "note", id: "preferences" }) },
   { label: "组件", run: () => { if (view) openComponents(); } },
-  ...view ? [{ label: "懒加载", sub: `${view.lazy} 分钟`, run: openLazy }] : [],
+  ...view ? [
+    { label: "懒加载", sub: `${view.lazy} 分钟`, run: () => openLazy(anchor) },
+    { label: "任务排版", sub: view.layout === "summary" ? "精简摘要" : "分节目录", run: () => openLayout(anchor) },
+  ] : [],
 ]);
+more.onclick = () => openMore(more);
+workMore.onclick = () => openMore(workMore);
 
-const openLazy = () => openMenu(more, [15, 30, 60].map(minutes => ({ label: `${minutes} 分钟`, sub: minutes === view!.lazy ? "✓" : "", run: async () => {
+const openLazy = (anchor: HTMLElement) => openMenu(anchor, [15, 30, 60].map(minutes => ({ label: `${minutes} 分钟`, sub: minutes === view!.lazy ? "✓" : "", run: async () => {
   show(await call<View>("ui_lazy", { minutes }));
   notice(`懒加载已设为 ${minutes} 分钟`);
 } })), "超过此时间没有动静的任务，内容有变化或点开时才重新读取");
+
+const openLayout = (anchor: HTMLElement) => openMenu(anchor, (["outline", "summary"] as const).map(layout => ({
+  label: layout === "outline" ? "分节目录（方案 A）" : "精简摘要（方案 B）",
+  sub: layout === view!.layout ? "✓" : "",
+  run: async () => {
+    const next = show(await call<View>("ui_layout", { layout }));
+    notice(`任务排版已设为${next.layout === "summary" ? "精简摘要" : "分节目录"}`);
+  },
+})));
 
 window.setInterval(() => {
   for (const node of document.querySelectorAll<HTMLElement>("[data-elapsed]")) node.textContent = spent(Date.now() - Date.parse(node.dataset.elapsed!));

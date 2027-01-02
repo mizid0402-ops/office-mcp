@@ -3,12 +3,12 @@ import type { RunView, WorkItem } from "./work.js";
 /** How a task reads, for the page and for the report alike. */
 
 export const scenes: Record<string, string> = { plan: "出方案", "cross-check": "复核", "code-review": "复审", "cold-read": "通读",
-  "ui-review": "界面审查", implement: "编写", search: "检索" };
+  "ui-review": "界面审查", implement: "编写", search: "检索", handoff: "接手开工" };
 const hosts: [RegExp, string][] = [[/^claude/i, "Claude Code"], [/^codex/i, "Codex"], [/^(gemini|antigravity)/i, "Antigravity"]];
 const makers: Record<string, string> = { claude: "Claude", codex: "GPT", gpt: "GPT", gemini: "Gemini" };
 
 type Named = { provider: string; model: string };
-export const sceneName = (scene: string | null) => scene ? scenes[scene] ?? scene : "";
+export const sceneName = (scene: string | null) => scene === "conference" ? "会议入席" : scene ? scenes[scene] ?? scene : "";
 export const hostName = (host: string | null) => host ? hosts.find(([name]) => name.test(host))?.[1] ?? host : "主控";
 export const makerName = (run: Named) => makers[run.provider.toLowerCase()] ?? (run.provider || run.model);
 
@@ -40,7 +40,8 @@ export interface Step { key: string; kind: "round" | "after" | "result"; at: num
 
 export function steps({ runs, items }: { runs: readonly RunView[]; items: readonly WorkItem[] }): Step[] {
   const found: Step[] = [], rounds: Step[] = [], ends = (run: RunView) => run.ended ? Date.parse(run.ended) : Infinity;
-  for (const run of [...runs].sort((a, b) => Date.parse(a.started) - Date.parse(b.started))) {
+  // Whoever only joined the conference was never handed a task, so there is no round to show.
+  for (const run of runs.filter(run => !run.joined).sort((a, b) => Date.parse(a.started) - Date.parse(b.started))) {
     const last = rounds.at(-1), at = Date.parse(run.started);
     if (last && last.runs[0].scene === run.scene && at < Math.min(...last.runs.map(ends))) last.runs.push(run);
     else rounds.push({ key: `round-${run.id}`, kind: "round", at, number: rounds.length + 1, runs: [run], items: [] });
@@ -66,9 +67,9 @@ export function steps({ runs, items }: { runs: readonly RunView[]; items: readon
       continue;
     }
     const before = found.filter(step => step.kind !== "after" && step.at <= at).sort((a, b) => a.at - b.at).at(-1)!, key = `${part ?? "after"}-${before.key}`;
-    // One message to several models stays together, whatever was written in between.
-    const group = item.kind === "user" ? item.aside?.group : undefined;
-    let step = found.find(step => group && step.items.some(other => other.kind === "user" && other.aside?.group === group)) ?? found.find(step => step.key === key);
+    // One message to several models stays together, whatever was written in between, and so does a discussion that goes on by itself.
+    const whole = (item: WorkItem) => item.kind === "user" ? item.aside?.meeting ?? item.aside?.group : undefined, group = whole(item);
+    let step = found.find(step => group && step.items.some(other => whole(other) === group)) ?? found.find(step => step.key === key);
     if (!step) found.push(step = { key, kind: "after", at: Math.max(at, before.at + 1), number: 0, runs: [], items: [], ...(part ? { title: part } : {}) });
     step.items.push(item);
   }
@@ -110,6 +111,9 @@ export function arranged(step: Step): { item: WorkItem; to?: RunView[]; again?: 
     ...step.runs.flatMap(run => step.items.filter(item => item.kind !== "result" && item.run === run.id && !(same && item.kind === "task"))).map(item => ({ item }))];
 }
 
+/** What the office asks of the models between two rounds goes by its first line; the rest is meant for them alone. */
+export const guideTitle = ({ text }: { text: string }) => text.split("\n", 1)[0];
+
 /** The step already carries that heading. */
 export const resultText = (text: string) => text.replace(/^#{1,6}\s*结论\s*\n/, "");
 
@@ -124,7 +128,7 @@ export function locate(talk: { runs: readonly RunView[]; items: readonly WorkIte
     const item = arranged(step).map(({ item }) => item).find(item => "text" in item && bare(item.text).includes(wanted));
     if (!item) continue;
     const run = talk.runs.find(run => item.kind !== "result" && run.id === item.run);
-    const from = item.kind === "task" ? `${hostName(talk.host)} 的任务` : item.kind === "user" ? "您的消息" : run && label(run);
+    const from = item.kind === "task" ? `${hostName(talk.host)} 的任务` : item.kind === "user" ? item.from === "office" ? guideTitle(item) : "您的消息" : run && label(run);
     return { item: item.id, from: [from, step.number ? `第 ${step.number} 轮` : "", stepTitle(step)].filter(Boolean).join(" · ") };
   }
   return undefined;

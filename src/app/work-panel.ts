@@ -1,10 +1,11 @@
-import { marked } from "marked";
+import { marked, type Token } from "marked";
 import type { Inbox, Report } from "../server/inbox.js";
-import { arranged, bare, hostName, label, makerName, resultText, sceneName, spent, stepNote, steps, stepTitle, type Step } from "../server/talk.js";
+import { arranged, bare, guideTitle, hostName, label, makerName, resultText, sceneName, spent, stepNote, steps, stepTitle, type Step } from "../server/talk.js";
 import type { TaskPlace } from "../server/component.js";
-import type { RunView, Talk as TaskTalk, TaskRow, WorkItem } from "../server/work.js";
-import { renderMarkdown } from "./markdown.js";
-import { atEnd, extent, follow, following, goTo, readNote } from "./reading.js";
+import type { Layout, RunView, Talk as TaskTalk, TaskRow, WorkItem } from "../server/work.js";
+import type { SeatState, SeatView, WorkshopView } from "../server/workshop.js";
+import { hasContent, opening, outline, renderMarkdown, summaryHint, type Outline } from "./markdown.js";
+import { atEnd, endShown, extent, follow, following, goTo, readNote } from "./reading.js";
 import type { Place } from "../server/progress.js";
 import type { MenuItem } from "./menu.js";
 
@@ -15,6 +16,7 @@ export type Lists = { reports: (Report & Reading)[]; tasks: (TaskRow & Reading)[
 type Item = WorkItem;
 
 interface Tools {
+  more: HTMLButtonElement;
   h<K extends keyof HTMLElementTagNameMap>(tag: K, cls: string, ...children: Child[]): HTMLElementTagNameMap[K];
   btn(text: string, cls: string, action: () => unknown, key: string): HTMLButtonElement;
   call<T>(name: string, args?: Record<string, unknown>): Promise<T>;
@@ -34,7 +36,7 @@ interface Tools {
   home(): void;
 }
 
-const doing: Record<string, string> = { plan: "出方案", implement: "编写", search: "检索" };
+const doing: Record<string, string> = { plan: "出方案", implement: "编写", search: "检索", handoff: "接手开工" };
 const tints: Record<string, string> = { Claude: "#c8683f", GPT: "#3b3b38", Gemini: "#1a7f6b",
   DeepSeek: "#3f63d6", "智谱 GLM": "#2b57d9", Kimi: "#4a4a46", MiniMax: "#d9453a", 千问: "#6a4de0", 硅基流动: "#7a4fc0", OpenRouter: "#5b6472", OpenCode: "#3b3b38" };
 /** More than this is read in an editor. */
@@ -65,10 +67,11 @@ export const maker = (run: { provider: string; model: string }) => {
 };
 
 /** The work a skill hands out: lines for the first page, the conversation of one task, and the reader for reports. */
-export function workPanel(page: HTMLElement, shell: HTMLElement, { h, btn, call, notice, copy, openMenu, closeMenu, menuAnchor, wire, chevron, read = () => call<Lists>("ui_inbox"), changed, viewing = () => {}, home }: Tools) {
+export function workPanel(page: HTMLElement, shell: HTMLElement, { more, h, btn, call, notice, copy, openMenu, closeMenu, menuAnchor, wire, chevron, read = () => call<Lists>("ui_inbox"), changed, viewing = () => {}, home }: Tools) {
   let lists: Lists = { reports: [], tasks: [] }, known = "", showSeen = false;
   let view: { kind: "task"; id: string } | { kind: "report"; id: string } | { kind: "note"; id: "rules" | "preferences" } | undefined;
   let talk: Talk | undefined, drawn = "", chosen: string | undefined, sending = false;
+  let layout: Layout = "outline";
   /** The words the user was led to. */
   let led: { item: string; quote: string } | undefined;
   const open = new Set<string>(), drafts = new Map<string, { text: string; tool?: string; /** The one it is meant for, where a component offers the choice. */ to?: string }>();
@@ -95,19 +98,39 @@ export function workPanel(page: HTMLElement, shell: HTMLElement, { h, btn, call,
   wire(input, say);
   const foot = h("div", "say work-foot", h("div", "col"));
   const box = h("div", "say-box", to, input, send);
+  /** How a question to all goes on. Begins with the user's settings, and stays as chosen while the task is open. */
+  let ways: { rounds: number; hands_on: boolean; stop_on_consensus: boolean } | undefined;
+  const range = h("input", "ways-range"), most = h("span", "ways-most"), hands = h("input", ""), agree = h("input", "");
+  range.type = "range";
+  range.step = "1";
+  range.dataset.key = "ways-rounds";
+  range.setAttribute("aria-label", "最多几轮");
+  hands.type = agree.type = "checkbox";
+  hands.dataset.key = "ways-hands";
+  agree.dataset.key = "ways-agree";
+  const chooseWays = () => {
+    ways = { rounds: Number(range.value), hands_on: hands.checked, stop_on_consensus: agree.checked };
+    foots();
+  };
+  for (const control of [range, hands, agree]) control.addEventListener("input", chooseWays);
+  /** Seats that a question to all leaves out, as long as the task is open. */
+  const excluded = new Set<string>(), seatsBtn = btn("", "text-btn", pickSeats, "ways-seats");
+  seatsBtn.id = "ways-seats";
+  const waysBar = h("div", "ways", h("label", "ways-item", most, range), h("label", "ways-item", hands, "副本动手"), h("label", "ways-item", agree, "共识即停"), seatsBtn);
   const act = btn("", "bar-btn work-act", async () => {
     const { tool } = talk!.place!.action!;
     chosen = undefined;
     draw(await call<Talk>(tool, { task_id: talk!.id }), true);
   }, "work-act");
-  page.replaceChildren(h("header", "bar", h("div", "col", back, title, sub, act)), scroll, beside, foot);
+  page.replaceChildren(h("header", "bar", h("div", "col", back, title, sub, act, more)), scroll, beside, foot);
 
   const time = (start: string) => {
     const node = h("span", "", spent(Date.now() - Date.parse(start)));
     node.dataset.elapsed = start;
     return node;
   };
-  const markdown = (text: string) => h("div", "prose", renderMarkdown(marked.lexer(text), h));
+  const prose = (tokens: Token[]) => h("div", "prose", renderMarkdown(tokens, h));
+  const markdown = (text: string) => prose(marked.lexer(text));
 
   // The first page
 
@@ -171,11 +194,11 @@ export function workPanel(page: HTMLElement, shell: HTMLElement, { h, btn, call,
   // A task as a conversation
 
   const runOf = (id: string) => talk!.runs.find(run => run.id === id)!;
-  /** Who gets the message unless the user picks someone: the one answering now, or else the last one that did. */
+  /** Who gets the message unless the user picks someone: the one answering now, or else the last one that did. Whoever only joined the conference comes after those that worked on the task. */
   const target = () => {
-    const able = talk?.runs.filter(run => run.can_reply) ?? [];
-    return able.find(run => run.id === chosen) ?? [...able].reverse().find(run => run.status === "running") ??
-      [...able].sort((a, b) => (Date.parse(a.ended ?? "") || 0) - (Date.parse(b.ended ?? "") || 0)).at(-1);
+    const able = talk?.runs.filter(run => run.can_reply) ?? [], handed = able.filter(run => !run.joined), usual = handed.length ? handed : able;
+    return able.find(run => run.id === chosen) ?? [...usual].reverse().find(run => run.status === "running") ??
+      [...usual].sort((a, b) => (Date.parse(a.ended ?? "") || 0) - (Date.parse(b.ended ?? "") || 0)).at(-1);
   };
 
   /** Written for other readers than the ones the box would send it to now, so the user has to choose them anew. */
@@ -198,6 +221,9 @@ export function workPanel(page: HTMLElement, shell: HTMLElement, { h, btn, call,
     return seats?.find(({ id }) => id === wanted) ?? seats?.[0];
   };
 
+  /** Set while the message would go to everyone and may go on by itself. */
+  const rounds = () => seat()?.id === "all" ? talk?.place?.say?.rounds : undefined;
+
   function pickTarget() {
     if (menuAnchor() === to) return closeMenu(true);
     const picked = seat();
@@ -205,58 +231,137 @@ export function workPanel(page: HTMLElement, shell: HTMLElement, { h, btn, call,
       run: () => choose(id) })));
     const current = target();
     openMenu(to, (talk?.runs ?? []).filter(run => run.can_reply).reverse().map(run => ({ label: label(run),
-      sub: [sceneName(run.scene), run.status === "running" && "回答中", run.id === current?.id && "✓"].filter(Boolean).join(" · "),
+      sub: [sceneName(run.joined ? "conference" : run.scene), run.status === "running" && "回答中", run.id === current?.id && "✓"].filter(Boolean).join(" · "),
       run: () => choose(run.id) })));
+  }
+
+  /** Everyone a question to all can go to. */
+  const seats = () => talk?.place?.say?.to.filter(({ id }) => id !== "all") ?? [];
+  function pickSeats() {
+    if (menuAnchor() === seatsBtn) return closeMenu(true);
+    openMenu(seatsBtn, seats().map(({ id, label, note }) => ({ label, sub: [note === "待入席" && note, !excluded.has(id) && "✓"].filter(Boolean).join(" · "), run: () => {
+      if (!excluded.delete(id)) {
+        if (seats().filter(seat => !excluded.has(seat.id)).length < 2) notice("至少保留一个席位");
+        else excluded.add(id);
+      }
+      foots();
+      // Several can be changed one after another.
+      pickSeats();
+    } })));
   }
 
   async function say() {
     const run = target(), text = input.value.trim(), place = talk?.place?.say, to = seat();
-    if (!run || !text || sending || place?.waits || astray() || view?.kind !== "task") return;
-    const { id } = view;
+    if (!(to ?? run) || !text || sending || place?.waits || astray() || view?.kind !== "task") return;
+    const { id } = view, known = new Set(talk!.runs.map(({ id }) => id));
     sending = send.disabled = true;
     try {
-      const next = place && to ? await call<Talk>(place.tool, { task_id: id, to: to.id, text }) : await call<Talk>("ui_work_say", { run_id: run.id, text });
-      input.value = "";
+      const next = place && to ? await call<Talk>(place.tool, { task_id: id, to: to.id, text, ...(rounds() ? { ...ways, exclude: seats().map(({ id }) => id).filter(id => excluded.has(id)) } : {}) }) : await call<Talk>("ui_work_say", { run_id: run!.id, text });
+      // Whoever was spoken to for the first time has a record now, and stays the one that is chosen, and left out of questions to all if it was.
+      if (to?.note === "待入席") {
+        const created = next.runs.find(({ id }) => !known.has(id))?.id;
+        if (chosen === to.id) chosen = created;
+        if (excluded.delete(to.id) && created) excluded.add(created);
+      }
       drafts.delete(id);
-      input.dispatchEvent(new Event("input"));
-      if (view?.kind === "task" && view.id === id) draw(next, true);
+      // The user may be writing in another task by now.
+      if (view?.kind === "task" && view.id === id) {
+        input.value = "";
+        input.dispatchEvent(new Event("input"));
+        draw(next, true);
+      }
     } finally {
       sending = false;
       ready();
     }
   }
 
-  /** Long text stays folded until asked for. Short text has nothing to unfold, which only shows once it is laid out. */
-  function folded(id: string, text: string, lines: number, toggles: Child[] = [], note: Child = null) {
-    const expanded = open.has(id);
-    const body = markdown(text);
-    if (!expanded) body.classList.add("work-text");
-    if (!expanded) body.style.setProperty("-webkit-line-clamp", String(lines));
-    const toggle = btn(expanded ? "收起" : "展开全文", "text-btn primary", () => {
-      if (expanded) open.delete(id);
-      else open.add(id);
-      paint();
-    }, `fold-${id}`);
-    toggle.setAttribute("aria-expanded", String(expanded));
-    if (!expanded) toggle.dataset.fold = "";
-    return [body, h("div", "work-foot-line", h("span", "soft", note), h("span", "spacer"), ...toggles, toggle)];
+  const topOf = (node: Element) => node.getBoundingClientRect().top;
+  const found = (by: "key" | "anchor", value: string) => feed.querySelector<HTMLElement>(`[data-${by}="${CSS.escape(value)}"]`);
+  /** Where the conversation comes out from under the heading of its step. */
+  const under = () => topOf(scroll) + feed.querySelector<HTMLElement>(".work-step")!.offsetHeight;
+  /** Redraws after a press, with that part where it stood on the screen, or at `least` if it stood higher. */
+  function keep(by: "key" | "anchor", value: string, least = -Infinity) {
+    const top = Math.max(topOf(found(by, value)!), least);
+    paint();
+    scroll.scrollTop += topOf(found(by, value)!) - top;
+    place.pressed();
+  }
+  /** `pressed` is the button, where it does not go by the same name. */
+  const flip = (key: string, pressed = key) => {
+    if (!open.delete(key)) open.add(key);
+    keep("key", pressed);
+  };
+
+  type Written = Extract<Item, { text: string }>;
+  /** The parts of what a model wrote, if it is long enough to be taken apart. */
+  const partsOf = (item: Item, tokens?: Token[]) => layout === "outline" && (item.kind === "answer" || item.kind === "reply")
+    ? outline(tokens ?? marked.lexer(item.text)) : undefined;
+  const partKey = (id: string, index: number) => `part-${id}-${index}`;
+  /** A heading with nothing below it has nothing to unfold. */
+  const partKeys = (id: string, { rest }: Outline) => rest.flatMap(({ body }, index) => hasContent(body) ? [partKey(id, index)] : []);
+
+  const textKeys = (id: string, parts?: Outline) => [id, ...(parts ? partKeys(id, parts) : [])];
+  const setOpen = (keys: string[], expanded: boolean) => {
+    for (const key of keys) {
+      if (expanded) open.add(key);
+      else open.delete(key);
+    }
+  };
+
+  function headings(id: string, { rest }: Outline) {
+    return h("div", "prose", rest.map(({ title, body }, index) => {
+      if (!hasContent(body)) return h("div", "part-head", renderMarkdown([title], h));
+      const key = partKey(id, index), head = btn("", "part-head", () => flip(key), key);
+      head.append(h("span", "part-name", renderMarkdown(title.tokens, h)), chevron());
+      head.setAttribute("aria-expanded", String(open.has(key)));
+      return h("section", "part", head, open.has(key) && renderMarkdown(body, h));
+    }));
   }
 
-  function speech(item: { id: string }, who: string, tint: string, aside: Child, at: Child, ...children: Child[]) {
-    const mark = h("span", "work-mark", [...who][0]);
-    mark.style.background = tint;
-    mark.style.color = "white";
-    const node = h("article", "work-msg", h("div", "msg-head", h("div", "msg-who", mark, h("b", "", who), h("span", "soft", aside)), h("span", "msg-side", at)), h("div", "", children));
+  /** How much of a long text shows before it is unfolded. */
+  const TASK_LINES = 3, ANSWER_LINES = 6, SUMMARY_LINES = 5;
+  function messageText(item: Written, text: string, toggles: Child[] = [], note: Child = null) {
+    const { id } = item, task = item.kind === "task", tokens = marked.lexer(text), parts = partsOf(item, tokens);
+    const first = parts?.first ?? tokens, preview = opening(first), keys = textKeys(id, parts);
+    const summary = layout === "summary" && !task, firstOpen = open.has(id);
+    const expanded = keys.every(key => open.has(key));
+    const body = prose(firstOpen ? first : preview.head);
+    if (!firstOpen) {
+      body.classList.add("work-text");
+      body.style.setProperty("-webkit-line-clamp", String(task ? TASK_LINES : summary ? SUMMARY_LINES : ANSWER_LINES));
+    }
+    const block = preview.stopped === "table" ? `表格 · ${preview.rows} 行` : preview.stopped === "code" ? "代码块" : "";
+    const hint = task && preview.head.length ? "" : summary ? summaryHint(tokens) || block : block;
+    const toggle = btn(expanded ? "收起" : "展开全文", "text-btn primary", () => {
+      setOpen(keys, !expanded);
+      // Folded up from far below, the message comes back into sight at its beginning.
+      keep("anchor", id, expanded ? under() : undefined);
+    }, `fold-${id}`);
+    toggle.setAttribute("aria-expanded", String(expanded));
+    if (!firstOpen && !parts && !preview.truncated && !(task && item.full)) toggle.dataset.fold = id;
+    return [body, !firstOpen && !!hint && (summary ? h("div", "work-hint", hint) : btn(`${hint} ›`, "text-btn work-hint", () => {
+      open.add(id);
+      keep("anchor", id);
+    }, `opening-${id}`)), parts && headings(id, parts),
+      h("div", "work-foot-line", h("span", "soft", note), h("span", "spacer"), ...toggles, toggle)];
+  }
+
+  function speech(item: { id: string }, run: RunView, aside: Child, at: Child, ...children: Child[]) {
+    const node = h("article", `work-msg is-${layout}`, h("div", "msg-head", h("div", "msg-who",
+      layout === "summary" && modelMark(run), h("b", "", label(run)), h("span", "soft", aside)), h("span", "msg-side", at)), h("div", "", children));
     node.dataset.anchor = item.id;
     return node;
+  }
+  function modelMark(run: RunView) {
+    const { name, tint } = maker(run), mark = h("span", "work-mark", name.slice(0, 1));
+    mark.style.setProperty("--maker-tint", tint);
+    mark.setAttribute("aria-hidden", "true");
+    return mark;
   }
 
   const access = (run: RunView) => h("span", run.writable ? "work-write" : "", !run.writable ? "只读" : run.paths?.length ? `可改 ${run.paths.join("、")}` : "可改文件");
   const cost = (run: RunView) => run.cost ? ` · ¥${run.cost < 0.01 ? "0.01" : run.cost.toFixed(2)}` : "";
-  const flip = (key: string) => {
-    if (!open.delete(key)) open.add(key);
-    paint();
-  };
   /** What a run has changed in its copy of the project, read when it is asked for. */
   const patches = new Map<string, Patch>();
   async function readPatch(run: RunView) {
@@ -276,10 +381,14 @@ export function workPanel(page: HTMLElement, shell: HTMLElement, { h, btn, call,
   }
   function files(run: RunView): Child {
     if (!open.has(`files-${run.id}`)) return null;
-    const patch = patches.get(run.id);
-    if (!patch?.files.size) return h("ul", "work-files", run.changed.map((file, i) => h("li", "", btn(file, "file", () => copy(file, "已复制路径"), `file-${run.id}-${i}`))));
+    return diffs(run.id, run.changed);
+  }
+  /** The changes that were read under `id`, file by file; until then, or where there are too many, the names alone. */
+  function diffs(id: string, names: readonly string[]): Child {
+    const patch = patches.get(id);
+    if (!patch?.files.size) return h("ul", "work-files", names.map((file, i) => h("li", "", btn(file, "file", () => copy(file, "已复制路径"), `file-${id}-${i}`))));
     return h("div", "diffs", [...patch.files].map(([file, { lines, plus, minus }]) => {
-      const key = `diff-${run.id}-${file}`, head = btn("", "diff-head", () => flip(key), key);
+      const key = `diff-${id}-${file}`, head = btn("", "diff-head", () => flip(key), key);
       head.append(h("span", "diff-name", file), plus > 0 && h("span", "diff-plus", `+${plus}`) || "", minus > 0 && h("span", "diff-minus", `−${minus}`) || "");
       head.setAttribute("aria-expanded", String(open.has(key)));
       return [head, open.has(key) && h("pre", "diff", lines.slice(0, DIFF_LINES).map(line =>
@@ -288,12 +397,82 @@ export function workPanel(page: HTMLElement, shell: HTMLElement, { h, btn, call,
     }));
   }
 
-  function stepNode(step: Step, nodes: HTMLElement[]) {
-    const shut = open.has(`shut-${step.key}`), head = btn("", "work-step", () => {
-      if (shut) open.delete(`shut-${step.key}`);
-      else open.add(`shut-${step.key}`);
+  const states: Record<SeatState, string> = { none: "", pending: "待采纳", applying: "正在写入", auto_applied: "已自动应用", applied: "已采纳", rolling_back: "正在撤回", rolled_back: "已撤回", discarded: "已丢弃" };
+
+  /** What one model has changed in its copy, and what the user can do with it. */
+  function seatRow(shop: WorkshopView, { seat, label: who, state, files, plus, minus, conflicts, reason }: SeatView) {
+    const id = `${shop.id}-${seat}`, key = `seat-${id}`, given = { task_id: talk!.id, meeting: shop.id, seat };
+    const press = (text: string, tool: string, done: string, cls = "text-btn primary") => btn(text, cls, async () => {
+      const next = await call<Talk>(tool, given);
+      if (tool === "ui_conference_discard") {
+        for (const name of [...open]) if (name === key || name.startsWith(`diff-${id}-`)) open.delete(name);
+        patches.delete(id);
+      }
+      draw(next);
+      notice(done);
+    }, `${tool}-${id}`);
+    const look = btn(open.has(key) ? "收起改动" : "看改动", "text-btn primary", async () => {
+      flip(key);
+      if (!open.has(key)) return;
+      const { patch, large } = await call<{ patch: string; large?: boolean }>("ui_conference_diff", given);
+      patches.set(id, { files: split(patch), large });
       paint();
-    }, `step-${step.key}`);
+    }, key);
+    look.setAttribute("aria-expanded", String(open.has(key)));
+    const waits = state === "pending" || state === "rolled_back", inside = state === "applied" || state === "auto_applied";
+    // Writing that was cut off. Once the user has looked at the files, the rest can go.
+    const broken = (state === "applying" || state === "rolling_back") && !!reason;
+    return h("div", "shop-seat", h("div", "shop-line", h("b", "", who), h("span", "soft", `${files.length} 个文件`), h("span", "diff-plus", `+${plus}`), h("span", "diff-minus", `−${minus}`),
+      h("span", "spacer"), !shop.running && h("span", `shop-state is-${broken ? "pending" : state}`, broken ? "需核对" : states[state])),
+      conflicts.length > 0 && h("p", "shop-note work-write", `与 ${conflicts.join("、")} 改了同一文件`),
+      state === "pending" && !!reason && !conflicts.length && h("p", "shop-note soft", `未自动应用：${reason}`),
+      broken && h("p", "shop-note work-write", reason),
+      !shop.running && state !== "discarded" && h("div", "shop-line", look, waits && press("采纳到项目", "ui_conference_apply", "已采纳到项目"),
+        inside && press("撤回", "ui_conference_rollback", "已撤回"), (waits || broken) && press("丢弃", "ui_conference_discard", "已丢弃", "text-btn danger")),
+      state !== "discarded" && open.has(key) && diffs(id, files.map(({ path }) => path)));
+  }
+
+  function shopCard(shop: WorkshopView, before = false): HTMLElement {
+    const given = { task_id: talk!.id, meeting: shop.id }, targets = talk!.place?.handoff?.targets ?? [];
+    const pack = async () => {
+      const { text } = await call<{ text: string }>("ui_conference_handoff", given);
+      await copy(text, "已复制，发给主控即可开工");
+    };
+    const hand = btn("交给主控", "text-btn primary", () => {
+      if (!targets.length) return pack();
+      if (menuAnchor() === hand) return closeMenu(true);
+      openMenu(hand, [...targets.map(({ provider, model, label, host }) => ({ label: `唤起 ${label} 开工`, sub: host ? "原主控" : "", run: async () => {
+        draw(await call<Talk>("ui_conference_wake", { ...given, provider, model }), true);
+        notice(`已唤起 ${label} 开工`);
+      } })), { label: "复制交接包", sub: "贴给当前窗口", run: pack }]);
+    }, `hand-${shop.id}`);
+    hand.id = `hand-${shop.id}`;
+    return h("section", "shop", h("div", "shop-line", h("b", "shop-title", before ? "之前的讨论" : "会议结果"), h("span", "soft", shop.running ? "进行中" : shop.conclusion), h("span", "spacer"), !shop.running && hand),
+      before && h("p", "shop-note soft", shop.words.slice(0, 60)), !!shop.note && h("p", "shop-note soft", shop.note), shop.seats.map(seat => seatRow(shop, seat)));
+  }
+
+  /** The office asks the models to answer each other. That is not the user's word, so it only marks where a round begins. */
+  function roundLine(item: Extract<Item, { kind: "user" }>) {
+    const line = h("div", "work-turn", h("span", "", guideTitle(item)));
+    line.dataset.anchor = item.id;
+    return line;
+  }
+
+  /** The buttons of texts that are still folded. */
+  const FOLDS = '[data-key^="fold-"]:not([hidden])';
+  const FOLDED = `${FOLDS}[aria-expanded="false"]`;
+  function stepNode(step: Step, nodes: HTMLElement[]) {
+    const shut = open.has(`shut-${step.key}`), head = btn("", "work-step", () => flip(`shut-${step.key}`, `step-${step.key}`), `step-${step.key}`);
+    // What it says depends on which texts are long, and is filled in once they are laid out.
+    const all = step.kind !== "result" && btn("", "text-btn", () => {
+      const expand = !!node.querySelector(FOLDED), top = under();
+      const first = [...node.querySelectorAll<HTMLElement>("[data-anchor]")].find(message => message.getBoundingClientRect().bottom > top);
+      const ids = new Set([...node.querySelectorAll<HTMLElement>(FOLDS)].map(fold => fold.dataset.key!.slice("fold-".length)));
+      for (const item of step.items) if (ids.has(item.id)) setOpen(textKeys(item.id, partsOf(item)), expand);
+      // The heading may be stuck to the top of the screen, so the message below it is what stays.
+      if (first) keep("anchor", first.dataset.anchor!, expand ? undefined : top);
+      else keep("key", `all-${step.key}`);
+    }, `all-${step.key}`);
     const mark = h("span", "work-mark", step.kind === "round" ? String(step.number) : step.kind === "result" ? "✓" : "↳");
     if (step.title) mark.textContent = [...step.title].at(-1)!;
     mark.style.background = step.kind === "result" ? "#3a8a5f" : step.kind === "round" || step.title ? "#5c6f94" : "#98a2b3";
@@ -303,7 +482,7 @@ export function workPanel(page: HTMLElement, shell: HTMLElement, { h, btn, call,
       h("span", "soft", step.kind === "result" ? `${hostName(talk!.host)} · ${when(step.items[0].at)}` : stepNote(step)),
       h("span", "spacer"), chevron());
     head.setAttribute("aria-expanded", String(!shut));
-    const node = h("section", `work-round is-${step.kind}`, head, !shut && h("div", "work-round-body", nodes));
+    const node = h("section", `work-round is-${step.kind}`, h("div", "work-head", head, all), !shut && h("div", "work-round-body", nodes));
     if (step.kind === "result") node.dataset.step = "result";
     return node;
   }
@@ -312,11 +491,7 @@ export function workPanel(page: HTMLElement, shell: HTMLElement, { h, btn, call,
   function brought(item: Extract<Item, { kind: "reply" }>): [Child, Child] {
     const list = item.aside?.brought ?? [], key = `brought-${item.id}`;
     if (!list.length) return [null, null];
-    const toggle = btn(open.has(key) ? "收起带入内容" : `带入 ${list.length} 条`, "text-btn primary", () => {
-      if (open.has(key)) open.delete(key);
-      else open.add(key);
-      paint();
-    }, key);
+    const toggle = btn(open.has(key) ? "收起带入内容" : `带入 ${list.length} 条`, "text-btn primary", () => flip(key), key);
     toggle.setAttribute("aria-expanded", String(open.has(key)));
     return [toggle, open.has(key) && h("div", "work-brought", "发送前带入的内容", h("ul", "", list.map(text => h("li", "", text))))];
   }
@@ -325,26 +500,21 @@ export function workPanel(page: HTMLElement, shell: HTMLElement, { h, btn, call,
     const host = hostName(talk!.host), // A tool may give its full name, such as "codex-mcp-client".
       hostRun = { provider: (/^(claude|codex|gemini|antigravity)/i.exec(talk!.host ?? "")?.[1] ?? talk!.host ?? "").toLowerCase().replace("antigravity", "gemini"), model: "" }, hostMaker = talk!.host ? maker(hostRun) : { name: "主控", tint: "#5b6472" };
     if (item.kind === "result") {
-      // The step is already called that.
       const node = h("article", "work-result", markdown(resultText(item.text)));
       node.dataset.anchor = item.id;
       return node;
     }
-    const run = runOf(item.run), { tint } = maker(run), who = label(run);
+    const run = runOf(item.run), who = label(run);
     switch (item.kind) {
       case "task": {
         const whole = `${item.id}-whole`, text = open.has(whole) && item.full ? item.full : item.text;
         const node = h("article", "work-task", h("div", "msg-head", h("span", "soft", `${hostMaker.name || host} 发给 ${(to ?? [run]).map(label).join("、")}`), h("span", "msg-side", when(item.at))),
-          folded(item.id, text || "未记录任务内容", 3, item.full && open.has(item.id) ? [btn(open.has(whole) ? "只看任务" : "完整提示词", "text-btn", () => {
-            if (open.has(whole)) open.delete(whole);
-            else open.add(whole);
-            paint();
-          }, whole)] : []));
+          messageText(item, text || "未记录任务内容", item.full && open.has(item.id) ? [btn(open.has(whole) ? "只看任务" : "完整提示词", "text-btn", () => flip(whole), whole)] : []));
         node.dataset.anchor = item.id;
         return node;
       }
       case "running":
-        return speech(item, who, tint, run.reason, time(run.started),
+        return speech(item, run, run.reason, time(run.started),
           h("p", "soft", `正在${doing[run.scene ?? ""] ?? sceneName(run.scene) ?? ""}${run.changed.length ? `，已改动 ${run.changed.length} 个文件` : "…"}`),
           h("div", "work-foot-line", access(run), h("span", "spacer"), changes(run),
             btn("停止", "text-btn danger", async () => { draw(await call<Talk>("ui_work_stop", { run_id: run.id })); notice("正在停止"); }, `stop-${run.id}`)), files(run));
@@ -357,7 +527,7 @@ export function workPanel(page: HTMLElement, shell: HTMLElement, { h, btn, call,
           line.dataset.anchor = item.id;
           return line;
         }
-        return speech(item, who, tint, run.reason, when(item.at), !!halted && h("p", "work-halt", halted), folded(item.id, item.text, 6, [changes(run)], note), files(run));
+        return speech(item, run, run.reason, when(item.at), !!halted && h("p", "work-halt", halted), messageText(item, item.text, [changes(run)], note), files(run));
       }
       case "user": {
         const waits = item.state === "queued" && run.status === "running";
@@ -366,6 +536,11 @@ export function workPanel(page: HTMLElement, shell: HTMLElement, { h, btn, call,
         const node = h("article", `work-mine${waits ? " waits" : ""}`, h("p", "", item.text), h("div", "work-foot-line", h("span", "soft", note), h("span", "spacer"),
           waits && btn("撤回", "text-btn primary", async () => {
             const { text, task } = await call<{ text: string; task: Talk }>("ui_work_withdraw", { run_id: run.id, message_id: item.id });
+            if (view?.kind !== "task" || view.id !== task.id) {
+              const draft = drafts.get(task.id);
+              drafts.set(task.id, { ...draft, text: [text, draft?.text].filter(Boolean).join("\n") });
+              return;
+            }
             input.value = [text, input.value].filter(Boolean).join("\n");
             input.dispatchEvent(new Event("input"));
             draw(task);
@@ -377,8 +552,8 @@ export function workPanel(page: HTMLElement, shell: HTMLElement, { h, btn, call,
       }
       case "reply": {
         const [toggle, told] = brought(item);
-        return speech(item, who, tint, null, when(item.at), !!item.error && h("p", "work-halt", item.error),
-          folded(item.id, item.text, 6, [toggle], `回复你${item.seconds === null ? "" : ` · ${spent(item.seconds * 1000)}`}`), told);
+        return speech(item, run, null, when(item.at), !!item.error && h("p", "work-halt", item.error),
+          messageText(item, item.text, [toggle], `${(item.aside?.round ?? 1) > 1 ? `第 ${item.aside!.round} 轮` : "回复你"}${item.seconds === null ? "" : ` · ${spent(item.seconds * 1000)}`}`), told);
       }
     }
   }
@@ -412,16 +587,33 @@ export function workPanel(page: HTMLElement, shell: HTMLElement, { h, btn, call,
   function foots() {
     const run = target();
     toName.textContent = astray() ? "请选择" : seat()?.label ?? (run ? label(run) : "");
-    box.hidden = !run;
+    // In a conference there may be someone to write to although no session of the work goes on.
+    box.hidden = !run && !seat();
+    const limits = rounds();
+    waysBar.hidden = !limits;
+    if (limits) {
+      ways ??= { rounds: limits.value, hands_on: limits.handsOn, stop_on_consensus: limits.consensus };
+      range.min = String(limits.min);
+      range.max = String(limits.max);
+      range.value = String(ways.rounds);
+      most.textContent = `最多 ${range.value} 轮`;
+      hands.checked = ways.hands_on && !limits.readOnly;
+      hands.disabled = !!limits.readOnly;
+      hands.parentElement!.title = limits.readOnly ? "会议设置损坏，只讨论、不动手" : "";
+      agree.checked = ways.stop_on_consensus;
+      const all = seats();
+      seatsBtn.hidden = all.length < 2;
+      seatsBtn.textContent = `席位 ${all.filter(({ id }) => !excluded.has(id)).length}/${all.length}`;
+    }
     act.textContent = talk?.place?.action?.label ?? "";
     act.hidden = !talk?.place?.action;
     ready();
   }
 
-  /** Redraws the conversation without moving what the user is reading. */
-  function paint(toEnd = false, left?: Place) {
+  /** Redraws the conversation without moving what the user is reading, unless it is to `stick` to the end. */
+  function paint(stick = false, left?: Place) {
     if (!talk || view?.kind !== "task") return;
-    const entering = drawn !== talk.id, stick = toEnd || !entering && gap() < 40;
+    const entering = drawn !== talk.id;
     drawn = talk.id;
     const edge = scroll.getBoundingClientRect().top;
     const anchor = [...feed.querySelectorAll<HTMLElement>("[data-anchor]")].find(node => node.getBoundingClientRect().bottom > edge);
@@ -433,21 +625,30 @@ export function workPanel(page: HTMLElement, shell: HTMLElement, { h, btn, call,
     // A component has more to say than fits beside the title.
     if (talk.place?.note) scroll.before(sub);
     else title.after(sub);
-    sub.replaceChildren(h("span", "work-state", talk.place?.note ?? standing), ...talk.items.some(item => item.kind === "result") ? [btn("查看结论", "text-btn primary", toResult, "work-to-result")] : []);
+    const { stop, workshop } = talk.place ?? {};
+    // Stays in sight between two answers as well.
+    sub.replaceChildren(h("span", !talk.place?.note && !working && over() ? "work-state is-ended" : "work-state", talk.place?.note ?? standing),
+      ...stop ? [btn("停止", "text-btn danger", async () => { draw(await call<Talk>(stop.tool, { task_id: talk!.id })); notice("正在停止"); }, "work-stop")] : [], ...talk.items.some(item => item.kind === "result") ? [btn("查看结论", "text-btn primary", toResult, "work-to-result")] : []);
     sub.hidden = false;
     const answering = talk.items.filter((item): item is Extract<Item, { kind: "user" }> => item.kind === "user" &&
       (item.state === "sending" ? runOf(item.run).status !== "running" || !!runOf(item.run).answered : item.state === "queued" && runOf(item.run).status !== "running"));
     feed.replaceChildren(...steps(talk).map(step => stepNode(step, arranged(step).flatMap(({ item, to, again }) => {
-      const nodes = again && item.kind === "user" ? item.state === "failed" && !talk!.items.some(({ id }) => id === `${item.id}-reply`) ? [missed(item)] : [] : [bubble(item, to)];
+      const office = item.kind === "user" && item.from === "office";
+      const nodes = item.kind === "user" && (again || office) ? [...(again ? [] : [roundLine(item)]),
+        ...(item.state === "failed" && !talk!.items.some(({ id }) => id === `${item.id}-reply`) ? [missed(item)] : [])] : [bubble(item, to)];
       if (!answering.some(({ id }) => id === item.id)) return nodes;
       const run = runOf((item as Extract<Item, { run: string }>).run);
-      const { stop } = talk!.place ?? {};
-      return [...nodes, speech({ id: `${item.id}-answering` }, label(run), maker(run).tint, null, null, h("p", "soft", "正在回答你…"),
-        stop && h("div", "work-foot-line", h("span", "spacer"), btn("停止", "text-btn danger", async () => { draw(await call<Talk>(stop.tool, { task_id: talk!.id })); notice("正在停止"); }, `stop-${item.id}`)))];
-    }))));
+      return [...nodes, speech({ id: `${item.id}-answering` }, run, null, null, h("p", "soft", office ? "正在互评…" : "正在回答你…"))];
+    }))), ...workshop ? [shopCard(workshop), ...(workshop.earlier ?? []).map(shop => shopCard(shop, true))] : []);
     for (const toggle of feed.querySelectorAll<HTMLElement>("[data-fold]")) {
-      const body = toggle.closest("article")!.querySelector(".work-text")!;
-      toggle.hidden = body.scrollHeight <= body.clientHeight + 1 && !talk.items.some(item => item.kind === "task" && item.full && toggle.dataset.key === `fold-${item.id}`);
+      const article = toggle.closest("article")!, body = article.querySelector(".work-text");
+      toggle.hidden = !!body && body.scrollHeight <= body.clientHeight + 1;
+      if (toggle.hidden) article.querySelector("div.work-hint")?.setAttribute("hidden", "");
+    }
+    for (const all of feed.querySelectorAll<HTMLElement>('[data-key^="all-"]')) {
+      const round = all.closest(".work-round")!;
+      all.textContent = round.querySelector(FOLDED) ? "全部展开" : "全部收起";
+      all.hidden = !round.querySelector(FOLDS);
     }
     highlight();
     foots();
@@ -469,7 +670,7 @@ export function workPanel(page: HTMLElement, shell: HTMLElement, { h, btn, call,
     if (checked !== talk.at) {
       checked = talk.at;
       place.settle();
-    }
+    } else place.still();
   }
 
   /** Marks the quote wherever the page has broken it up, and returns its first piece. */
@@ -506,10 +707,13 @@ export function workPanel(page: HTMLElement, shell: HTMLElement, { h, btn, call,
     if (!talk || view?.kind !== "task" || view.id !== task) return;
     led = { item, quote };
     for (const step of steps(talk)) if (step.items.some(({ id }) => id === item)) open.delete(`shut-${step.key}`);
-    open.add(item);
+    const said = talk.items.find(({ id }) => id === item);
+    if (said) setOpen(textKeys(item, partsOf(said)), true);
     paint();
     const target = feed.querySelector(`[data-anchor="${CSS.escape(item)}"] mark`) ?? feed.querySelector(`[data-anchor="${CSS.escape(item)}"]`);
     if (target) scroll.scrollTop += target.getBoundingClientRect().top - scroll.getBoundingClientRect().top - scroll.clientHeight / 3;
+    // Taken there by the page; the user has not scrolled to it.
+    place.still();
   }
 
   let shown = "";
@@ -521,16 +725,18 @@ export function workPanel(page: HTMLElement, shell: HTMLElement, { h, btn, call,
     if (!toEnd && (menuAnchor() && page.contains(menuAnchor()) || !getSelection()!.isCollapsed && feed.contains(getSelection()!.anchorNode))) return;
     shown = key;
     talk = next;
-    paint(toEnd, left);
+    // Whoever watches the end of work in progress goes on watching it.
+    paint(toEnd || !over() && gap() < 40, left);
   }
 
   // How far the user has read
 
   const over = () => talk?.state === "finished" || talk?.state === "quiet";
-  /** What came of a task can be read here too. */
-  function resultRead() {
+  /** A task is read once the end of what came of it has been on the screen, even with parts of it folded; without that, at the end of the page. */
+  function through() {
+    if (!talk!.items.some(({ kind }) => kind === "result")) return atEnd(scroll);
     const result = feed.querySelector<HTMLElement>('[data-step="result"] .work-result');
-    return !!result && result.getBoundingClientRect().bottom <= scroll.getBoundingClientRect().bottom + 4;
+    return endShown(result?.getBoundingClientRect().bottom, under(), scroll.getBoundingClientRect().bottom);
   }
   function here(): Place | undefined {
     const top = scroll.getBoundingClientRect().top, item = [...feed.querySelectorAll<HTMLElement>("[data-anchor]")].find(node => node.getBoundingClientRect().bottom > top);
@@ -540,7 +746,7 @@ export function workPanel(page: HTMLElement, shell: HTMLElement, { h, btn, call,
   }
   const report = () => view?.kind === "report" ? lists.reports.find(({ id }) => id === view!.id) : undefined;
   const place = follow(scroll, () => {
-    if (view?.kind === "task") return talk && over() ? { id: `process:${talk.id}`, version: talk.at, at: extent(scroll), done: atEnd(scroll) || resultRead(), place: here() } : undefined;
+    if (view?.kind === "task") return talk && over() ? { id: `process:${talk.id}`, version: talk.at, at: extent(scroll), done: through(), place: here() } : undefined;
     return view?.kind === "report" && version ? { id: `report:${view.id}`, version, at: extent(scroll), done: atEnd(scroll) } : undefined;
   }, async position => {
     await call("ui_reading", position);
@@ -567,15 +773,27 @@ export function workPanel(page: HTMLElement, shell: HTMLElement, { h, btn, call,
 
   /** `besides` leaves the first page in sight, where there is room for both. */
   async function show(next: NonNullable<typeof view>, besides = false) {
+    try {
+      await turnTo(next, besides);
+    } catch (error) {
+      // Otherwise the page stays empty, and the first page no longer keeps itself up to date.
+      if (view === next) close();
+      throw error;
+    }
+  }
+
+  async function turnTo(next: NonNullable<typeof view>, besides: boolean) {
     place.flush();
     view = next;
     version = checked = "";
     led = undefined;
     viewing(undefined);
     shown = drawn = "";
-    chosen = undefined;
+    chosen = ways = undefined;
+    excluded.clear();
     open.clear();
     sub.hidden = act.hidden = true;
+    more.hidden = next.kind !== "task";
     feed.replaceChildren();
     const footer = foot.firstElementChild!;
     if (next.kind === "task") {
@@ -583,7 +801,7 @@ export function workPanel(page: HTMLElement, shell: HTMLElement, { h, btn, call,
       if (view !== next) return;
       reveal(besides);
       input.value = drafts.get(next.id)?.text ?? "";
-      footer.replaceChildren(box);
+      footer.replaceChildren(waysBar, box);
       viewing(next.id);
       for (const key of place?.open ?? []) open.add(key);
       draw(found, false, place ?? undefined);
@@ -649,5 +867,12 @@ export function workPanel(page: HTMLElement, shell: HTMLElement, { h, btn, call,
     Promise.resolve(task ? call<Talk>("ui_work", { task_id: task }).then(next => draw(next)) : page.hidden ? load() : undefined).catch(() => {}).finally(() => { busy = false; });
   }, 1500);
 
-  return { sections, running, load, show, leave, jump, beside };
+  function setLayout(mode?: Layout) {
+    mode = mode === "summary" ? "summary" : "outline";
+    if (layout === mode) return;
+    layout = mode;
+    if (view?.kind === "task" && talk?.id === view.id) paint();
+  }
+
+  return { sections, running, load, show, leave, jump, beside, setLayout };
 }

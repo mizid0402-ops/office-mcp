@@ -72,6 +72,19 @@ test("a task nobody concluded is listed after two hours, and a dead program is n
   assert.equal(work.read("dead").runs[0].status, "failed");
 });
 
+test("a model that joins the conference is news, but does not put work back in progress that nobody concluded", async t => {
+  const { folder, work } = setup(t);
+  writeRun(folder, "1", { task_id: "a", started: ago(200), ended: ago(190), script: writeScript(folder), python }, { answer: "方案" });
+  work.setSeen("a");
+  assert.deepEqual(work.list().map(task => [task.state, task.seen]), [["quiet", true]]);
+  const run = work.seed("a", { provider: "gemini", model: "gemini-4-carbon", title: "标题" });
+  assert.equal(work.say(run, "成本多少？").state, "quiet");
+  await until(() => work.read("a").items.some(item => item.kind === "reply"), "no reply");
+  const [task] = work.list();
+  assert.deepEqual([task.state, task.seen], ["quiet", false]);
+  assert.ok(Date.parse(task.at) > Date.parse(ago(5)));
+});
+
 test("a message to a model that is still answering waits and can be taken back", t => {
   const { folder, work } = setup(t);
   const script = writeScript(folder);

@@ -1,6 +1,6 @@
 import { execFile, spawn, type ChildProcess } from "node:child_process";
-import { randomUUID } from "node:crypto";
-import { existsSync, readdirSync, readFileSync, renameSync, statSync, writeFileSync } from "node:fs";
+import { randomBytes, randomUUID } from "node:crypto";
+import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, statSync, writeFileSync } from "node:fs";
 import { basename, join } from "node:path";
 import { stamp, type OfficeDb } from "./db.js";
 
@@ -12,6 +12,8 @@ const PICKUP_MS = 4000;
 const GIT_MS = 5000;
 /** Minutes without news after which a record is only read again once its files have changed. */
 export const LAZY = [15, 30, 60] as const;
+export const LAYOUTS = ["outline", "summary"] as const;
+export type Layout = (typeof LAYOUTS)[number];
 
 export type RunStatus = "running" | "done" | "failed" | "stopped";
 /** run.json, as the skill's own script writes it. Anything may be missing. */
@@ -21,10 +23,12 @@ interface RunFile {
   error?: string; changed?: string[]; can_reply?: boolean; script?: string; python?: string;
   /** The component that made this record and goes on with it, instead of a script. */
   by?: string; paths?: string[]; cost?: number;
+  /** Made when a model joined the conference of a task that it was never handed. Holds nothing but that conversation. */
+  joined?: boolean;
 }
-interface Turn { id: string; time: string; role: "user" | "model"; text: string; seconds?: number; error?: string }
+interface Turn { id: string; time: string; role: "user" | "model"; text: string; seconds?: number; error?: string; from?: string }
 type NoteState = "queued" | "sending" | "sent" | "failed" | "cancelled";
-interface Note { id: string; time: string; text: string; state: NoteState; error?: string; /** When a failed one was given up. */ ended?: number }
+interface Note { id: string; time: string; text: string; state: NoteState; error?: string; /** "office" where the office itself wrote it. */ from?: string; /** When a failed one was given up. */ ended?: number }
 /** A record that has been without news for a while, as it was last read. */
 interface Kept { mark: string; run: RunFile; last: number; notes: Note[]; texts: Map<string, string> }
 /** Kept beside a message that a component sent: where it stands in the conversation, and what the model was told along with it. */
@@ -35,6 +39,15 @@ export interface Aside {
   group: string; to: string;
   /** What was passed on, as the page lists it, and by keys that only the component understands. */
   brought: string[]; keys: string[];
+  /** The discussion it belongs to, if that goes on by itself, and which round of it. */
+  meeting?: string; round?: number;
+}
+/** What the script is told about a message besides its words. */
+export interface SendOptions {
+  /** Written by the office, not by the user. */
+  from?: "office";
+  /** Where the model works for this message instead of the project, and whether it may change files there. */
+  workspace?: string; writable?: boolean;
 }
 
 export interface RunView {
@@ -46,12 +59,14 @@ export interface RunView {
   busy: boolean;
   /** Made by a component: which one, where the model may write, and what it cost in yuan. */
   by?: string; paths?: string[]; cost?: number;
+  /** Only joined the conference, and was never handed the task. */
+  joined?: boolean;
 }
 export type WorkItem =
   | { kind: "task"; id: string; run: string; at: string; text: string; full: string | null }
   | { kind: "answer"; id: string; run: string; at: string; text: string }
   | { kind: "running"; id: string; run: string; at: string }
-  | { kind: "user"; id: string; run: string; at: string; text: string; state: NoteState; error: string | null; aside?: Aside }
+  | { kind: "user"; id: string; run: string; at: string; text: string; state: NoteState; error: string | null; aside?: Aside; from?: string }
   | { kind: "reply"; id: string; run: string; at: string; text: string; seconds: number | null; error: string | null; aside?: Aside }
   | { kind: "result"; id: string; at: string; text: string };
 export interface TaskRow {
@@ -86,7 +101,7 @@ const list = (path: string) => {
     return [];
   }
 };
-const alive = (pid: number | undefined) => {
+export const alive = (pid: number | undefined) => {
   if (!pid) return true;
   try {
     process.kill(pid, 0);
@@ -144,6 +159,14 @@ export class Work {
 
   set lazy(minutes: number) {
     this.db.setSetting("lazy_minutes", String(minutes));
+  }
+
+  get layout(): Layout {
+    return this.db.setting("work_layout", "outline") === "summary" ? "summary" : "outline";
+  }
+
+  set layout(mode: Layout) {
+    this.db.setSetting("work_layout", mode);
   }
 
   /** Changes whenever the script or the office has written to a record: each message ends with a renamed file in the inbox. */
@@ -222,22 +245,27 @@ export class Work {
   }
 
   private row(id: string, runs: RunFile[], seen: Map<string, string>): TaskRow {
-    const working = runs.filter(run => run.status === "running"), result = this.result(id);
-    const last = Math.max(...runs.map(run => this.last(run)));
-    const over = result && time(result.at) >= Math.max(...runs.map(run => time(run.started)));
+    const working = runs.filter(run => run.status === "running"), result = this.result(id), handed = runs.filter(run => !run.joined);
+    // What is said by whoever only joined the conference is news, but does not put the work back in progress.
+    const last = Math.max(...runs.map(run => this.last(run))), handedLast = Math.max(...handed.map(run => this.last(run)));
+    const over = result && time(result.at) >= Math.max(...handed.map(run => time(run.started)));
     const at = new Date(over ? Math.max(last, time(result.at)) : last).toISOString();
-    const state = working.length ? "running" : over ? "finished" : this.now() - last > IDLE_MS ? "quiet" : "waiting";
+    const state = working.length ? "running" : over ? "finished" : this.now() - handedLast > IDLE_MS ? "quiet" : "waiting";
     const titled = runs.find(run => run.title);
     return { id, title: titled?.title ?? (plainLine(this.text(runs[0].run_id, "task.md")).slice(0, 30) || id),
-      host: runs.at(-1)!.host ?? null, project: runs.at(-1)!.project ?? null, started: runs[0].started, at, state, seen: (seen.get(id) ?? "") >= at,
-      lead: over ? plainLine(result.text) : "", stages: [...new Set(runs.map(run => run.scene).filter(scene => !!scene))] as string[],
+      host: handed.at(-1)!.host ?? null, project: handed.at(-1)!.project ?? null, started: runs[0].started, at, state, seen: (seen.get(id) ?? "") >= at,
+      lead: over ? plainLine(result.text) : "", stages: [...new Set(handed.map(run => run.scene).filter(scene => !!scene))] as string[],
       working: working.map(run => ({ provider: run.provider ?? "", model: run.model ?? run.provider ?? "", scene: run.scene ?? null, answered: !!this.answered(run) })), models: new Set(runs.map(run => run.model)).size };
   }
 
   private grouped() {
     const tasks = new Map<string, RunFile[]>();
     for (const run of this.runs()) tasks.set(run.task_id, [...tasks.get(run.task_id) ?? [], run]);
-    for (const runs of tasks.values()) runs.sort((a, b) => time(a.started) - time(b.started));
+    for (const [id, runs] of tasks) {
+      runs.sort((a, b) => time(a.started) - time(b.started));
+      // The work itself was moved away, or is too long ago.
+      if (runs.every(run => run.joined)) tasks.delete(id);
+    }
     return tasks;
   }
 
@@ -269,28 +297,33 @@ export class Work {
     return this.git.get(project)!.files;
   }
 
+  /** Nothing of a task that was kept is shown again. */
+  private forget(task: string) {
+    for (const [name, { run }] of this.kept) if (run.task_id === task) this.kept.delete(name);
+    this.results.delete(task);
+  }
+
   /** `opened` tells that the user has just come to the task, so that nothing kept is shown. */
   read(id: string, opened = false) {
-    if (opened) {
-      for (const [name, { run }] of this.kept) if (run.task_id === id) this.kept.delete(name);
-      this.results.delete(id);
-    }
+    if (opened) this.forget(id);
     const runs = this.grouped().get(id);
     if (!runs) throw new Error("任务记录不存在或已移走");
     const items: (WorkItem & { order: number })[] = [], views: RunView[] = [];
     const aside = (note: string) => this.aside(note);
     for (const run of runs) {
       const own = run.run_id, notes = this.kept.get(own)?.notes ?? this.notes(own), turns = this.turns(own);
-      const answered = this.answered(run), running = run.status === "running" && !answered, ended = answered ?? (running ? undefined : run.ended);
+      const answered = run.joined ? run.ended ?? run.started : this.answered(run), running = run.status === "running" && !answered, ended = answered ?? (running ? undefined : run.ended);
       views.push({ id: own, scene: run.scene ?? null, provider: run.provider ?? "", model: run.model ?? run.provider ?? "", reason: run.reason || null,
         writable: !!run.writable, started: run.started, ended: ended ?? null, answered: answered ?? null, status: run.status, error: run.error ?? null,
         changed: run.status === "running" && run.writable && run.project && !run.by ? this.touched(run.project) : run.changed ?? [], can_reply: run.can_reply !== false,
         busy: run.status === "running" || notes.some(note => note.state === "sending" || note.state === "queued"),
-        ...(run.by ? { by: run.by, paths: run.paths ?? [], cost: run.cost } : {}) });
+        ...(run.by ? { by: run.by, paths: run.paths ?? [], cost: run.cost } : {}), ...(run.joined ? { joined: true } : {}) });
       const brief = this.text(own, "brief.md"), task = this.text(own, "task.md") || brief;
-      items.push({ kind: "task", id: `${own}-task`, run: own, at: run.started, text: task, full: brief && brief !== task ? brief : null, order: time(run.started) });
+      if (!run.joined) items.push({ kind: "task", id: `${own}-task`, run: own, at: run.started, text: task, full: brief && brief !== task ? brief : null, order: time(run.started) });
       const end = time(ended) || time(run.started);
-      if (running) items.push({ kind: "running", id: `${own}-answer`, run: own, at: run.started, order: this.now() });
+      if (run.joined) {
+        // Neither a task nor an answer to it, only what is said below.
+      } else if (running) items.push({ kind: "running", id: `${own}-answer`, run: own, at: run.started, order: this.now() });
       else items.push({ kind: "answer", id: `${own}-answer`, run: own, at: ended ?? run.started, text: this.text(own, "answer.md"), order: end });
       // A message typed while the model was busy belongs after the answer it waited for.
       const after = (at: string) => running ? this.now() + 1 : Math.max(time(at), end + 1);
@@ -299,15 +332,17 @@ export class Work {
       const pending = new Set(notes.filter(note => note.state === "sending" && !turns.some(turn => turn.role === "model" && turn.id === note.id)).map(note => note.id));
       // The program ended after it had noted the message down, and never answered.
       const cut = new Map(notes.filter(note => note.state === "failed" && !turns.some(turn => turn.role === "model" && turn.id === note.id)).map(note => [note.id, note.error ?? null]));
+      // A component's own program does not write down who a message is from, but the message itself says so.
+      const office = new Set([...turns, ...notes].filter(({ from }) => from === "office").map(({ id }) => id)), from = (id: string) => office.has(id) ? { from: "office" } : {};
       for (const turn of turns) {
         if (turn.role === "user") told.add(turn.id);
         items.push(turn.role === "user"
-          ? { kind: "user", id: turn.id, run: own, at: turn.time, text: turn.text, state: pending.has(turn.id) ? "sending" : cut.has(turn.id) ? "failed" : "sent", error: cut.get(turn.id) ?? null, ...aside(turn.id), order: after(turn.time) }
+          ? { kind: "user", id: turn.id, run: own, at: turn.time, text: turn.text, state: pending.has(turn.id) ? "sending" : cut.has(turn.id) ? "failed" : "sent", error: cut.get(turn.id) ?? null, ...aside(turn.id), ...from(turn.id), order: after(turn.time) }
           : { kind: "reply", id: `${turn.id}-reply`, run: own, at: turn.time, text: turn.text, seconds: turn.seconds ?? null, error: turn.error ?? null, ...aside(turn.id), order: after(turn.time) + 1 });
       }
       for (const note of notes) {
         if (told.has(note.id) || note.state === "cancelled") continue;
-        items.push({ kind: "user", id: note.id, run: own, at: note.time, text: note.text, state: note.state, error: note.error ?? null, ...aside(note.id), order: after(note.time) });
+        items.push({ kind: "user", id: note.id, run: own, at: note.time, text: note.text, state: note.state, error: note.error ?? null, ...aside(note.id), ...from(note.id), order: after(note.time) });
       }
     }
     const row = this.row(id, runs, this.seen()), result = this.result(id);
@@ -324,7 +359,7 @@ export class Work {
   }
 
   /** `context` reaches the model together with the user's words, but is not one of them. */
-  send(runId: string, words: string, context?: string, aside?: Aside, id: string = randomUUID()) {
+  send(runId: string, words: string, context?: string, aside?: Aside, id: string = randomUUID(), opts: SendOptions = {}) {
     const run = this.find(runId);
     if (run.can_reply === false) throw new Error("该模型的会话无法继续");
     // A run that is still working may change files, and would pass the message on with that permission.
@@ -333,7 +368,7 @@ export class Work {
     const inbox = join(this.dir(runId), "inbox"), path = join(inbox, `${id}.json`);
     if (!existsSync(inbox)) throw new Error("该记录不支持插话");
     if (aside) this.keep(id, aside);
-    writeFileSync(`${path}.tmp`, JSON.stringify({ id, time: stamp(), text: words, context }), "utf8");
+    writeFileSync(`${path}.tmp`, JSON.stringify({ id, time: stamp(), text: words, context, ...opts }), "utf8");
     renameSync(`${path}.tmp`, path);
     // Looked at again: the run may have ended in between, and then nobody would pick the message up.
     const now = this.find(runId);
@@ -346,10 +381,10 @@ export class Work {
   }
 
   /** Notes down a message that is not going to be sent, so that the user sees why and can send it again. */
-  unsent(runId: string, words: string, error: string, aside: Aside) {
+  unsent(runId: string, words: string, error: string, aside: Aside, from?: "office") {
     const id = randomUUID(), path = join(this.dir(runId), "inbox", `${id}.failed.json`);
     this.keep(id, aside);
-    writeFileSync(`${path}.tmp`, JSON.stringify({ id, time: stamp(), text: words, error }), "utf8");
+    writeFileSync(`${path}.tmp`, JSON.stringify({ id, time: stamp(), text: words, error, from }), "utf8");
     renameSync(`${path}.tmp`, path);
   }
 
@@ -400,7 +435,7 @@ export class Work {
   giveUp(runId: string, id: string, error: string) {
     const path = join(this.dir(runId), "inbox", id), note = json<Note>(`${path}.sending.json`);
     if (!note) return;
-    writeFileSync(`${path}.failed.json.tmp`, JSON.stringify({ id, time: note.time, text: note.text, error }), "utf8");
+    writeFileSync(`${path}.failed.json.tmp`, JSON.stringify({ id, time: note.time, text: note.text, error, from: note.from }), "utf8");
     renameSync(`${path}.failed.json.tmp`, `${path}.failed.json`);
     renameSync(`${path}.sending.json`, `${path}.taken`);
   }
@@ -416,6 +451,54 @@ export class Work {
     if (!/[\\/]skills[\\/][^\\/]+[\\/]scripts[\\/][\w-]+\.py$/.test(script) || /(^|[\\/])\.\.([\\/]|$)/.test(script) || !existsSync(script) ||
         !/^python[\d.]*(\.exe)?$/i.test(basename(python.replace(/\\/g, "/")))) throw new Error("找不到派活脚本，无法继续该会话");
     return { script, python };
+  }
+
+  /** The script that handed out the latest work of a task, if it can still be used. */
+  scriptOf(taskId: string) {
+    const run = [...this.grouped().get(taskId) ?? []].reverse().find(run => run.script && !run.by);
+    try {
+      return run && this.command(run);
+    } catch {
+      return undefined;
+    }
+  }
+
+  /** Makes the record of a model that joins a task it was never handed. Its session begins with the first message. */
+  seed(taskId: string, { provider, model, title, project }: { provider: string; model: string; title: string; project?: string | null }) {
+    const found = this.scriptOf(taskId);
+    if (!found) throw new Error("找不到派活脚本，无法邀请该模型");
+    const started = stamp(), local = new Date(Date.parse(started) - new Date(started).getTimezoneOffset() * 60_000).toISOString();
+    // Folders are sorted by name, together with those of the script, so they have to begin alike.
+    const run_id = `${local.slice(0, 19).replace(/[-:]/g, "").replace("T", "-")}-${provider}-conf-${randomBytes(3).toString("hex")}`, path = join(this.dir(run_id), "run.json");
+    mkdirSync(join(this.dir(run_id), "inbox"), { recursive: true });
+    writeFileSync(`${path}.tmp`, `${JSON.stringify({ version: 1, run_id, task_id: taskId, title, scene: "conference", provider, model, effort: "medium", project, started, ended: started, status: "done",
+      session_id: null, can_reply: true, joined: true, ...found }, null, 2)}\n`, "utf8");
+    renameSync(`${path}.tmp`, path);
+    this.forget(taskId);
+    return run_id;
+  }
+
+  /** Starts a model that goes on with the work by itself. It leaves a record like any other work of the script. `prepare` writes its files, once nothing speaks against starting it. */
+  async wake(taskId: string, { provider, model, title, project, reason }: { provider: string; model: string; title: string; project: string; reason: string }, prepare: () => { briefPath: string; reportPath: string }) {
+    const found = this.scriptOf(taskId);
+    if (!found) throw new Error("找不到派活脚本，无法唤起");
+    if (!existsSync(project) || !statSync(project).isDirectory()) throw new Error(`项目目录不存在：${project}`);
+    // Its record takes a moment to appear, and two at once would work on the same files.
+    if (this.now() - (this.asked.get(taskId) ?? 0) < PICKUP_MS) throw new Error("刚刚唤起过，请稍候");
+    this.asked.set(taskId, this.now());
+    // With this set, the script would take the call for one from a model that it started itself.
+    const { MULTI_MODEL_ACTIVE: _, ...env } = process.env;
+    try {
+      const { briefPath, reportPath } = prepare();
+      const child = spawn(found.python, [found.script, "handoff", "--provider", provider, "--model", model, "--task-id", taskId, "--title", title, "--reason", reason,
+        "--workdir", project, "--brief", briefPath, "--out", reportPath],
+      { cwd: project, stdio: "ignore", detached: true, windowsHide: true, env: { ...env, MULTI_MODEL_HOME: this.folder } });
+      await new Promise<void>((done, failed) => child.once("spawn", done).once("error", failed));
+      child.unref();
+    } catch (error) {
+      this.asked.delete(taskId);
+      throw new Error(`没有唤起：${(error as Error).message}`);
+    }
   }
 
   /** Tells at once if nobody can go on with a record. */
@@ -442,7 +525,7 @@ export class Work {
         if (note.state !== "queued" && note.state !== "sending") continue;
         const path = join(this.dir(run.run_id), "inbox", note.id);
         try {
-          writeFileSync(`${path}.failed.json.tmp`, JSON.stringify({ id: note.id, time: note.time, text: note.text, error: reason }), "utf8");
+          writeFileSync(`${path}.failed.json.tmp`, JSON.stringify({ id: note.id, time: note.time, text: note.text, error: reason, from: note.from }), "utf8");
           renameSync(`${path}.failed.json.tmp`, `${path}.failed.json`);
           renameSync(`${path}.${note.state === "queued" ? "" : "sending."}json`, `${path}.taken`);
         } catch {

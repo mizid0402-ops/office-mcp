@@ -62,6 +62,9 @@ export function newestModels(source: string, listed: readonly ListedModel[]): Li
 
 export const priceOf = ({ id, listed }: Provider, model: string): Price => listed.find(entry => entry.id === model)?.price ?? listPrice(id, model) ?? unknownPrice;
 
+/** With less room than this an answer is cut off before it says anything, and the money is gone all the same. */
+export const LEAST_OUTPUT = 2000;
+
 /** For a model whose size is not known: a provider refuses more than its model takes. */
 const unknownSize: Limits = { context: 200_000, output: 32_000 };
 
@@ -71,7 +74,7 @@ const unknownSize: Limits = { context: 200_000, output: 32_000 };
  */
 export function limitsOf(provider: Provider, model: string, left = Infinity): Limits {
   const size = sizeOf(provider, model), context = size.context ?? unknownSize.context, most = Math.min(size.output ?? unknownSize.output, Math.floor(context * 0.4));
-  return { context, output: Math.max(Math.min(most, 8000), Math.min(most, Math.floor(left * 1_000_000 / priceOf(provider, model).output))) };
+  return { context, output: Math.min(most, Math.max(0, Math.floor(left * 1_000_000 / priceOf(provider, model).output))) };
 }
 
 export const endpointOf = ({ id, name, baseUrl, authHeader }: Provider): Endpoint => ({ id, name, baseUrl, ...(authHeader ? { authHeader } : {}) });

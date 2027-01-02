@@ -1,7 +1,8 @@
 import { spawn } from "node:child_process";
 import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { delimiter, join } from "node:path";
-import { findProgram, runProgram } from "./engine.js";
+import { runProgram } from "./engine.js";
+import { findProgram } from "./program.js";
 
 /** The line of OpenCode whose rights the office knows how to write. The command is fixed: nothing in it comes from the page. Newer versions of npm run a package's own setup only when it is named. */
 const COMMAND = ["install", "-g", "opencode-ai@1", "--allow-scripts=opencode-ai", "--no-audit", "--no-fund", "--loglevel=http"];

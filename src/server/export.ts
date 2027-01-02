@@ -2,7 +2,7 @@ import { existsSync, mkdirSync, renameSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import type { Asks, Decision } from "./asks.js";
 import { stamp, type OfficeDb } from "./db.js";
-import { arranged, hostName, label, resultText, stepNote, steps, stepTitle } from "./talk.js";
+import { arranged, guideTitle, hostName, label, resultText, stepNote, steps, stepTitle } from "./talk.js";
 import type { TaskRow, Work } from "./work.js";
 
 /** What goes into the name of a file whose author the reading list shows. */
@@ -37,7 +37,8 @@ export function taskReport(talk: ReturnType<Work["read"]>, decided: readonly Dec
       const run = talk.runs.find(run => run.id === item.run)!, who = label(run);
       if (item.kind === "task") parts.push(`### ${host} 发给 ${(to ?? [run]).map(label).join("、")}`, nested(item.text || "未记录任务内容", 3));
       else if (item.kind === "user") {
-        if (!again) parts.push(`### 用户发给 ${item.aside?.to ?? who}`, item.text);
+        if (item.from === "office") parts.push(...again ? [] : [`### ${guideTitle(item)}`]);
+        else if (!again) parts.push(`### 用户发给 ${item.aside?.to ?? who}`, item.text);
         if (item.state === "failed") parts.push(item.aside ? `（${who} 没有收到：${item.error ?? "发送失败"}）` : "（发送失败）");
       }
       else {

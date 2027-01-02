@@ -270,7 +270,8 @@ class Providers {
     renameSync(join(dir, "run.json.tmp"), join(dir, "run.json"));
     const child = this.launch("--run", run);
     child.once("error", error => {
-      put("run.json", JSON.stringify({ ...read<object>(join(dir, "run.json")), status: "failed", error: error.message, ended: new Date().toISOString() }));
+      put("run.json.tmp", JSON.stringify({ ...read<object>(join(dir, "run.json")), status: "failed", error: error.message, ended: new Date().toISOString() }));
+      renameSync(join(dir, "run.json.tmp"), join(dir, "run.json"));
     });
     return run;
   }

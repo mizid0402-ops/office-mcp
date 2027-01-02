@@ -19,12 +19,24 @@ export function follow<T extends Position>(scroll: HTMLElement, position: () => 
     window.clearTimeout(timer);
     timer = window.setTimeout(send, now.done ? 0 : 400);
   }, { passive: true });
+  const still = () => { rest = scroll.scrollTop; };
   return {
+    /** The page has moved it, not the user. */
+    still,
     /** The page has put it where it is. What fits on the screen has been read at once. */
     settle() {
-      rest = scroll.scrollTop;
+      still();
       const now = scroll.clientHeight ? position() : undefined;
       if (now?.done) void Promise.resolve(save(now)).catch(() => {});
+    },
+    /** The user has folded or unfolded something. That is kept, but nothing has been read by it. */
+    pressed() {
+      still();
+      const now = position();
+      if (!now) return;
+      waiting = { ...now, done: false };
+      window.clearTimeout(timer);
+      timer = window.setTimeout(send, 400);
     },
     /** Something else is about to be shown. */
     flush: send,
@@ -38,6 +50,8 @@ export function follow<T extends Position>(scroll: HTMLElement, position: () => 
 /** How much of it has been on the screen. */
 export const extent = (scroll: HTMLElement) => Math.min(1, (scroll.scrollTop + scroll.clientHeight) / Math.max(1, scroll.scrollHeight));
 export const atEnd = (scroll: HTMLElement) => scroll.scrollHeight - scroll.scrollTop - scroll.clientHeight < 4;
+/** Whether the end of a part is on the screen between `top` and `bottom`: not once it has been passed, nor while it is folded away and has none. */
+export const endShown = (end: number | undefined, top: number, bottom: number) => end !== undefined && end >= top && end <= bottom + 4;
 export const goTo = (scroll: HTMLElement, at: number | null) => { scroll.scrollTop = at === null ? 0 : at * scroll.scrollHeight - scroll.clientHeight; };
 export const readNote = (at: number | null) => at === null ? "" : `看到 ${Math.min(99, Math.max(1, Math.floor(at * 100)))}%`;
 /** The unread one below the one that is open, or else the first. */

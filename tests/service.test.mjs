@@ -1,19 +1,26 @@
 import assert from "node:assert/strict";
-import { readFileSync, rmSync } from "node:fs";
+import { execFile, spawn } from "node:child_process";
+import { once } from "node:events";
+import { existsSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { createServer } from "node:net";
 import { join, resolve } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import test from "node:test";
+import { pathToFileURL } from "node:url";
+import { promisify } from "node:util";
 import { Client } from "@modelcontextprotocol/client";
 import { StdioClientTransport } from "@modelcontextprotocol/client/stdio";
 import { startMaster } from "../dist/server/index.js";
 import { serviceEnv } from "../dist/server/launch.js";
-import { appHtml, caller, cleanup, folder, pipeName, question } from "./office-sample.mjs";
+import { dataLocked } from "../dist/server/lock.js";
+import { appHtml, caller, cleanup, folder, pipeName, question, until } from "./office-sample.mjs";
 
 const entry = resolve("dist/server/index.js");
 
 function office(t) {
   const root = folder(t, "service"), dataDir = join(root, "data"), pipe = pipeName(root);
-  const port = 48_100 + Math.floor(Math.random() * 800);
+  // A service keeps to its port, so these are not the ones web.test.mjs uses at the same time.
+  const port = 48_910 + Math.floor(Math.random() * 200);
   const hostFile = () => JSON.parse(readFileSync(join(dataDir, "office.host.json"), "utf8"));
   const clients = [];
   cleanup(t, async () => {
@@ -107,6 +114,81 @@ test("服务启动不了时退回本进程", async t => {
   cleanup(t, () => master.close());
   for (let i = 0; i < 2; i++) assert.deepEqual((await master.session.call("office_open", {}, () => master.session.window().overview())).asks, []);
   assert.equal(launches, 1);
+});
+
+/** The service by itself, the way Windows starts it; with `line` the way a tool does. `first` is run in it before anything else. */
+function serve(t, { root, dataDir, pipe, port }, { line = false, first = "" } = {}) {
+  const preload = join(root, "first.mjs"), host = join(dataDir, "office.host.json");
+  writeFileSync(preload, first);
+  const args = ["--data-dir", dataDir, "--pipe", pipe, "--web-port", String(port), "--work-dir", join(root, "work"), "--reports-dir", join(root, "reports")];
+  const child = spawn(process.execPath, ["--import", pathToFileURL(preload).href, entry, ...args, "--service"], { stdio: ["ignore", "ignore", "ignore", ...line ? ["ipc"] : []] });
+  const ended = once(child, "exit");
+  cleanup(t, async () => { child.kill(); await ended; });
+  return { child, ended, host, log: () => readFileSync(join(dataDir, "office.service.log"), "utf8"), opened: () => until(() => existsSync(host), "服务打开"),
+    stop: () => promisify(execFile)(process.execPath, [entry, ...args, "--stop"]) };
+}
+
+test("服务的端口被占用时说明原因并退出，不换端口，数据和管道都放开", async t => {
+  const o = office(t), blocker = createServer().listen(o.port, "127.0.0.1");
+  cleanup(t, () => { blocker.close(); });
+  await once(blocker, "listening");
+  const { ended, host, log } = serve(t, o);
+  assert.deepEqual(await ended, [1, null]);
+  assert.match(log(), new RegExp(`端口 ${o.port} 已被其他程序占用（EADDRINUSE）`));
+  assert.deepEqual([dataLocked(o.dataDir), existsSync(host)], [false, false]);
+
+  // In one process, where nothing is let go of just because the process ends.
+  const options = { dataDir: o.dataDir, pipe: o.pipe, token: "t", reportsDir: o.root, appHtml, webPort: o.port, service: { onStopped() {} } };
+  await assert.rejects(startMaster(options), /已被其他程序占用/);
+  await new Promise(done => blocker.close(done));
+  const master = await startMaster(options);
+  cleanup(t, () => master.close());
+  assert.equal(master.session.panelUrl(), `http://127.0.0.1:${o.port}/`);
+});
+
+test("Windows 启动的服务一直开着，工具启动的 12 小时没人用就退出", async t => {
+  // Half a day passes in less than a second.
+  const first = `const now = Date.now, start = now(), every = setInterval;
+Date.now = () => start + (now() - start) * 50_000;
+globalThis.setInterval = (run, ms, ...rest) => every(run, Math.min(ms, 50), ...rest);`;
+  const tool = serve(t, office(t), { line: true, first });
+  assert.deepEqual(await tool.ended, [0, null]);
+  const windows = serve(t, office(t), { first });
+  await windows.opened();
+  await delay(2500);
+  assert.deepEqual([windows.child.exitCode, windows.child.signalCode], [null, null]);
+});
+
+test("Windows 启动的服务意外出错时，原因写进日志", async t => {
+  const o = office(t), host = join(o.dataDir, "office.host.json");
+  const { ended, log } = serve(t, o, { first: `import { existsSync } from "node:fs"; setInterval(() => { if (existsSync(${JSON.stringify(host)})) throw new Error("意外出错"); }, 50);` });
+  assert.deepEqual(await ended, [1, null]);
+  assert.match(log(), /意外出错/);
+});
+
+test("关闭办公室时等服务真正退出才返回；一直不退出时报错，不强行结束", async t => {
+  const slow = serve(t, office(t), { first: "const exit = process.exit; process.exit = code => { setTimeout(() => exit.call(process, code), 1000); };" });
+  await slow.opened();
+  const { pid } = slow.child, data = join(slow.host, "..");
+  assert.match((await slow.stop()).stdout, /办公室已关闭/);
+  assert.throws(() => process.kill(pid, 0), { code: "ESRCH" });
+  assert.deepEqual([dataLocked(data), existsSync(slow.host)], [false, false]);
+
+  const stuck = serve(t, office(t), { first: "process.exit = () => {}; setInterval(() => {}, 1000);" });
+  await stuck.opened();
+  await assert.rejects(stuck.stop(), ({ code, stderr }) => code === 1 && /10 秒后仍未退出/.test(stderr));
+  assert.equal(stuck.child.exitCode, null);
+});
+
+test("服务卡死、不回应关闭请求时，按时报错，不一直等", async t => {
+  const o = office(t), host = join(o.dataDir, "office.host.json");
+  const hung = serve(t, o, { first: `import { existsSync } from "node:fs"; setInterval(() => { if (existsSync(${JSON.stringify(host)})) for (;;); }, 20);` });
+  await hung.opened();
+  const start = Date.now();
+  await assert.rejects(hung.stop(), ({ code, stderr }) => code === 1 && /10 秒内没有回应/.test(stderr));
+  assert.ok(Date.now() - start < 15_000, `等了 ${Date.now() - start} 毫秒`);
+  assert.equal(hung.child.exitCode, null);
+  hung.child.kill("SIGKILL");
 });
 
 test("服务不沿用启动它的那个对话的环境", () => {

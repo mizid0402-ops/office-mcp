@@ -35,13 +35,20 @@ class Steward {
 
   list(): Entry[] {
     const { tasks, over, of, loose, reports } = this.parts();
+    const progress = this.window.progress.all(), read = (id: string, version: string) => {
+      const row = progress.get(id);
+      return row?.version === version ? row.at : null;
+    };
     return [
       ...over.map(task => {
-        const decided = of.get(task.id) ?? [];
-        return { id: `task:${task.id}`, title: task.title, lead: task.state === "finished" ? task.lead : decided.length ? `已定：${decided.at(-1)!.answer}` : task.lead,
-          source: "办公室", at: latest(task.at, ...decided.map(({ at }) => at)), seen: task.seen, decided: decided.length, read: task.read };
+        const id = `task:${task.id}`, decided = of.get(task.id) ?? [];
+        return { id, title: task.title, lead: task.state === "finished" ? task.lead : decided.length ? `已定：${decided.at(-1)!.answer}` : task.lead,
+          source: "办公室", at: latest(task.at, ...decided.map(({ at }) => at)), seen: task.seen, decided: decided.length, read: read(id, task.at) };
       }),
-      ...reports.map(report => ({ id: `report:${report.id}`, title: report.title, lead: report.lead, source: author(report), at: report.at, seen: report.seen, decided: 0, read: report.read })),
+      ...reports.map(report => {
+        const id = `report:${report.id}`;
+        return { id, title: report.title, lead: report.lead, source: author(report), at: report.at, seen: report.seen, decided: 0, read: read(id, report.at) };
+      }),
       // The user made it, so it is no news.
       ...loose.map(({ id, task_id, question, answer, host, at }) =>
         ({ id: `ask:${id}`, title: question, lead: `已定：${answer}`, source: tasks.find(({ id }) => id === task_id)?.title ?? hostName(host), at, seen: true, decided: 1, read: null })),

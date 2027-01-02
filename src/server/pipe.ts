@@ -53,7 +53,8 @@ export async function startPipe(name: string, token: string, dispatch: (method: 
   });
 }
 
-export function pipeCall(name: string, token: string, method: string, params: unknown) {
+/** Waits for the answer as long as it takes, unless given a limit. */
+export function pipeCall(name: string, token: string, method: string, params: unknown, timeoutMs?: number) {
   const request: Request = { id: randomUUID(), token, method, params };
   return new Promise<unknown>((resolve, reject) => {
     const socket = createConnection(name, () => socket.write(JSON.stringify(request) + "\n"));
@@ -62,9 +63,13 @@ export function pipeCall(name: string, token: string, method: string, params: un
       socket.destroy();
       reject(error);
     };
+    const timer = timeoutMs === undefined ? undefined : setTimeout(() => fail(new Error(`办公室 ${timeoutMs / 1000} 秒内没有回应`)), timeoutMs);
     socket.on("error", fail);
     lines.on("error", fail);
-    socket.once("close", () => reject(new Error("Named Pipe 已关闭")));
+    socket.once("close", () => {
+      clearTimeout(timer);
+      reject(new Error("Named Pipe 已关闭"));
+    });
     lines.once("line", line => {
       socket.end();
       try {

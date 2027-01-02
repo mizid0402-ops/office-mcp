@@ -23,6 +23,17 @@ function open(t) {
   return { work, month, window, call, decide, list: () => call("ui_steward").entries };
 }
 
+test("工作管家：没有条目时清单为空，标为已看后只有已看条目", t => {
+  const { month, call, list } = open(t);
+  assert.deepEqual(call("ui_steward"), { entries: [] });
+  writeFileSync(join(month, "单份报告.md"), "# 单份报告\n\n正文");
+  const [report] = list();
+  assert.deepEqual(list().map(({ seen }) => seen), [false]);
+  const seen = call("ui_steward_seen", { seen: true }).entries;
+  assert.deepEqual(seen.map(({ id, seen }) => [id, seen]), [[report.id, true]]);
+  assert.deepEqual(list(), seen);
+});
+
 test("工作管家：同一任务的结论、选择和报告合成一条，报告里写上定论", t => {
   const { work, month, window, call, decide, list } = open(t);
   writeRun(work, "1", { task_id: "a", title: "登录页", host: "claude", provider: "codex", model: "gpt-6.2-sol", started: ago(9), ended: ago(8) }, { answer: "完成" });
@@ -98,7 +109,8 @@ test("阅读进度：看了一半留在待看，看完才算已看；内容改�
   // The process of a task has a place of its own.
   const place = { item: "1-answer", into: 0.5, open: ["1-answer"] };
   read("process:a", 0.3, false, undefined, place);
-  assert.deepEqual([entry("task:a").seen, entry("task:a").read, call("ui_steward_open", { id: "task:a" }).left], [false, 0.3, null]);
+  assert.deepEqual([entry("task:a").seen, entry("task:a").read, call("ui_steward_open", { id: "task:a" }).left], [false, null, null]);
+  assert.equal(window.lists().tasks[0].read, 0.3);
   read("task:a", 0.7, false);
   assert.equal(entry("task:a").read, 0.7);
   read("task:a", 1, true);
@@ -107,4 +119,30 @@ test("阅读进度：看了一半留在待看，看完才算已看；内容改�
   assert.deepEqual([entry("task:a").seen, entry("task:a").read, window.progress.place("process:a")], [false, null, null]);
   window.reading("report:../x.md", "x", 0.5, false);
   assert.equal(window.progress.all().size, 0);
+});
+
+test("重读已看报告和任务时保留条目自身的进度，再读到底后清空", t => {
+  const { work, month, window, call, list } = open(t);
+  writeFileSync(join(month, "20270101-0300_方案_主控.md"), "# 方案\n\n先做对齐。\n");
+  writeRun(work, "1", { task_id: "a", title: "登录页", host: "claude", provider: "codex", model: "gpt-6.2-sol", started: ago(9), ended: ago(8) }, { answer: "完成" });
+  writeResult(work, "a", "通过。");
+
+  for (const { id } of list()) {
+    const opened = () => call("ui_steward_open", { id });
+    const entry = () => list().find(one => one.id === id);
+    const { version } = opened(), isTask = id === "task:a";
+    window.reading(id, version, 1, true);
+    if (isTask) window.reading("process:a", version, 0.3, false);
+    assert.deepEqual([entry().seen, entry().read, opened().left], [true, null, null]);
+
+    window.reading(id, version, 0.5, false);
+    assert.deepEqual([entry().seen, entry().read, opened().left], [true, 0.5, 0.5]);
+    const home = window.lists(), [row] = isTask ? home.tasks : home.reports;
+    assert.deepEqual([row.seen, row.read], [true, null]);
+
+    window.reading(id, version, 1, true);
+    assert.deepEqual([entry().seen, entry().read, opened().left], [true, null, null]);
+    assert.equal(window.progress.all().has(id), false);
+    if (isTask) assert.equal(window.progress.at("process:a", version), 0.3);
+  }
 });

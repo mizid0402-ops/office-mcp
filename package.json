@@ -1,8 +1,31 @@
 {
   "name": "office-mcp",
   "version": "0.1.0",
+  "description": "Multi-agent dashboard and MCP server for Claude Code, Codex and Gemini. 多模型协作的可视化窗口。",
+  "keywords": [
+    "mcp",
+    "mcp-server",
+    "claude-code",
+    "codex",
+    "gemini",
+    "antigravity",
+    "multi-agent",
+    "multi-model",
+    "agent-orchestration",
+    "agent-dashboard",
+    "deepseek",
+    "多模型协作",
+    "多智能体"
+  ],
   "private": true,
   "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/mizid0402-ops/multi-agent-office.git"
+  },
+  "engines": {
+    "node": ">=22.13"
+  },
   "type": "module",
   "scripts": {
     "build:ui": "vite build",

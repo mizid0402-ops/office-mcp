@@ -252,6 +252,21 @@ test("懒加载默认 30 分钟，只能选三档，重开后保持", async t =>
   assert.equal(master.session.window().db.setting("lazy_minutes", ""), "15");
 });
 
+test("任务排版默认分节目录，可在两种模式间切换，重开后保持", async t => {
+  const { root, call, master } = await office(t);
+  assert.equal((await call("ui_window")).layout, "outline");
+  assert.equal((await call("ui_layout", { layout: "summary" })).layout, "summary");
+  await assert.rejects(call("ui_layout", { layout: "other" }));
+  assert.equal((await call("ui_window")).layout, "summary");
+  await master.close();
+
+  const { call: reopened, master: second } = await office(t, { dataDir: join(root, "data") });
+  assert.equal((await reopened("ui_window")).layout, "summary");
+  assert.equal((await reopened("ui_layout", { layout: "outline" })).layout, "outline");
+  second.session.window().db.setSetting("work_layout", "other");
+  assert.equal((await reopened("ui_window")).layout, "outline");
+});
+
 test("待看清单：报告改写后显示新内容", t => {
   const { reports, window } = open(t), at = new Date(), month = `${at.getFullYear()}-${String(at.getMonth() + 1).padStart(2, "0")}`;
   mkdirSync(join(reports, month), { recursive: true });
