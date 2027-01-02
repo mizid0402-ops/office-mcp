@@ -158,13 +158,13 @@ Claude 和 GPT 的开关保存在 multi-model 的设置文件夹（`~/.config/mu
 | --- | --- |
 | `node tools/windows-service.mjs install` | 注册计划任务：登录时启动，意外退出后 5 分钟内重新打开 |
 | `node tools/windows-service.mjs uninstall` | 删除计划任务并关闭办公室 |
-| `node tools/windows-service.mjs upgrade` | 先构建新版本，再关闭、切换、重新打开；原版本留在 `dist.prev` |
+| `node tools/windows-service.mjs upgrade` | 先构建新版本，再关闭、切换、重新打开；原版本留在 `dist.prev`。需要先在程序文件夹运行 `npm.cmd ci` 装好构建工具 |
 | `node tools/windows-service.mjs sync` | 让 Claude Code、Codex、Antigravity 使用同一个办公室；Antigravity 需要用 `--antigravity-dir` 写明插件所在的文件夹 |
 
 - 按上面的步骤安装时，每条命令都要加上 `--data-dir "$env:USERPROFILE\office\.office-data" --reports-dir "$env:USERPROFILE\office\.office-data\reports"`，与注册时的位置一致。不加时使用项目文件夹以外的默认位置。
 - 网页端口被占用时，后台服务不换端口，直接退出并把原因写进数据目录里的 `office.service.log`。
 - 注册计划任务后，用 `--stop` 关闭的办公室会在 5 分钟内重新打开；要一直关闭，请用 `uninstall`。
-- `sync` 会改写 Claude Code 的配置文件，请先退出 Claude Code 再执行。
+- `sync` 会改写 Claude Code 的配置文件，请先退出 Claude Code 再执行。原配置备份在 `~/.config/office-mcp-backup`，其中可能含其他 MCP 的密钥，确认无误后可以删除。
 
 ## 构建和测试
 
